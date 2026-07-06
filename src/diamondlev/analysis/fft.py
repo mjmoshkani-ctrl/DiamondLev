@@ -4,7 +4,9 @@ import numpy as np
 from numpy.typing import ArrayLike, NDArray
 
 
-def compute_fft(y: ArrayLike, fs: float) -> tuple[NDArray[np.float64], NDArray[np.float64]]:
+def compute_fft(
+    y: ArrayLike, fs: float, window: str = "hann"
+) -> tuple[NDArray[np.float64], NDArray[np.float64]]:
     """Return single-sided FFT frequencies and amplitudes for a waveform."""
     samples = np.asarray(y, dtype=float)
     if samples.size == 0:
@@ -13,10 +15,21 @@ def compute_fft(y: ArrayLike, fs: float) -> tuple[NDArray[np.float64], NDArray[n
         raise ValueError("fs must be a positive finite sample rate")
 
     centered = samples - np.mean(samples)
-    window = np.hanning(samples.size)
+    window_values = _window_values(window, samples.size)
     frequencies = np.fft.rfftfreq(samples.size, d=1.0 / fs)
-    amplitudes = np.abs(np.fft.rfft(centered * window)) / samples.size
+    amplitudes = np.abs(np.fft.rfft(centered * window_values)) / samples.size
     return frequencies, amplitudes
+
+
+def _window_values(window: str, length: int) -> NDArray[np.float64]:
+    name = window.strip().lower()
+    if name == "rectangular":
+        return np.ones(length, dtype=float)
+    if name == "hamming":
+        return np.hamming(length)
+    if name == "blackman":
+        return np.blackman(length)
+    return np.hanning(length)
 
 
 def find_peak(
@@ -41,4 +54,3 @@ def find_peak(
     masked_freq = frequencies[mask]
     idx = int(np.argmax(masked_amp))
     return float(masked_freq[idx]), float(masked_amp[idx])
-

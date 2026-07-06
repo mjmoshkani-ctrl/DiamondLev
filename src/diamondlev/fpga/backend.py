@@ -1,0 +1,227 @@
+from __future__ import annotations
+
+import logging
+import time
+
+import numpy as np
+from numpy.typing import NDArray
+
+from diamondlev.fpga.registers import ADC_CLOCK_HZ, DEFAULT_MONITOR_PORT, nearest_decimation
+from diamondlev.fpga.diamondlev_client import DiamondLevFpgaClient
+
+
+logger = logging.getLogger("diamondlev")
+
+
+class NativeFpgaError(RuntimeError):
+    """Raised when the native FPGA backend cannot perform an operation."""
+
+
+class NativeFpgaBackend:
+    """DiamondLev-native FPGA backend.
+
+    This class deliberately has no PyRPL, qasync, or Qt dependency. It owns only
+    the fast FPGA path. SCPI remains responsible for safety, DIO, and slow AIN.
+    """
+
+    def __init__(
+        self,
+        host: str,
+        port: int = DEFAULT_MONITOR_PORT,
+        timeout_s: float = 1.0,
+    ) -> None:
+        self.host = host
+        self.port = port
+        self.timeout_s = timeout_s
+        self.startup_mode = "manual"
+        self.startup_message = ""
+        self.decimation = 64
+        self.frame_length = 16_384
+        self.stream_chunk_length = 2_048
+        self.stream_running = False
+        self.stream_decimation: int | None = None
+        self.stream_channels: int | None = None
+        self.trigger_source = "immediately"
+        self.trigger_level_v = 0.0
+        self.average = False
+        self.client = DiamondLevFpgaClient(host, port=port, timeout_s=timeout_s)
+
+    @property
+    def is_connected(self) -> bool:
+        return self.client.is_connected
+
+    def connect(self) -> None:
+        try:
+            self.client.connect()
+            if not self.client.ping():
+                raise NativeFpgaError("DiamondLev FPGA server did not respond to PING")
+            self.startup_message = (
+                f"Native FPGA connected to DiamondLev board server on port {self.port}"
+            )
+            logger.info(
+                "native fpga connected host=%s port=%s startup_mode=%s",
+                self.host,
+                self.port,
+                self.startup_mode,
+            )
+        except Exception as exc:
+            raise NativeFpgaError(f"Native FPGA connection failed: {exc}") from exc
+
+    def close(self) -> None:
+        try:
+            if self.client.is_connected and self.stream_running:
+                self.client.stop_stream()
+        except Exception:
+            logger.exception("native fpga stop_stream failed during close")
+        finally:
+            self.stream_running = False
+            self.client.close()
+
+    def identify(self) -> str:
+        if self.client.is_connected:
+            return self.client.identify()
+        return f"DiamondLev native FPGA backend on {self.host}:{self.port}"
+
+    def configure_scope(
+        self,
+        trigger_source: str = "immediately",
+        trigger_level_v: float = 0.0,
+        hysteresis_v: float = 0.01,
+        trigger_delay_s: float = 0.0,
+        average: bool = False,
+    ) -> None:
+        self.trigger_source = trigger_source
+        self.trigger_level_v = float(trigger_level_v)
+        self.average = bool(average)
+        logger.debug(
+            "native diamondlev scope settings trigger=%s level=%.6f hysteresis=%.6f delay=%.6f average=%s",
+            trigger_source,
+            self.trigger_level_v,
+            float(hysteresis_v),
+            float(trigger_delay_s),
+            self.average,
+        )
+
+    def read_fast(
+        self,
+        decimation: int = 64,
+        read_ch1: bool = True,
+        read_ch2: bool = True,
+    ) -> tuple[NDArray[np.float64], NDArray[np.float64]]:
+        t0 = time.perf_counter()
+        decimation = nearest_decimation(decimation)
+        try:
+            self.decimation = decimation
+            channels = (1 if read_ch1 else 0) | (2 if read_ch2 else 0)
+            self._ensure_stream(decimation=decimation, channels=channels)
+            ch1, ch2 = self.client.read_stream(
+                chunk_length=self.stream_chunk_length,
+                channels=channels,
+            )
+            logger.debug(
+                "native fpga frame backend=native_fpga decimation=%s fs=%.3f duration=%.6f dt=%.3f ms",
+                decimation,
+                ADC_CLOCK_HZ / decimation,
+                self.stream_chunk_length / (ADC_CLOCK_HZ / decimation),
+                (time.perf_counter() - t0) * 1000.0,
+            )
+            return ch1, ch2
+        except Exception as exc:
+            logger.exception("native fpga read_fast failed")
+            raise NativeFpgaError(f"Native FPGA acquisition failed: {exc}") from exc
+
+    def read_scope_frame(
+        self,
+        decimation: int = 64,
+        read_ch1: bool = True,
+        read_ch2: bool = True,
+    ) -> tuple[NDArray[np.float64], NDArray[np.float64]]:
+        channels = (1 if read_ch1 else 0) | (2 if read_ch2 else 0)
+        if self.stream_running:
+            self.client.stop_stream()
+            self.stream_running = False
+        return self.client.read_scope(
+            decimation=nearest_decimation(decimation),
+            length=self.frame_length,
+            channels=channels,
+        )
+
+    def _ensure_stream(self, decimation: int, channels: int) -> None:
+        if channels == 0:
+            return
+        if (
+            self.stream_running
+            and self.stream_decimation == decimation
+            and self.stream_channels == channels
+        ):
+            return
+        if self.stream_running:
+            self.client.stop_stream()
+            self.stream_running = False
+        message = self.client.start_stream(
+            decimation=decimation,
+            channels=channels,
+            chunk_length=self.stream_chunk_length,
+        )
+        logger.info(
+            "native fpga start_stream decimation=%s channels=%s chunk_length=%s message=%s",
+            decimation,
+            channels,
+            self.stream_chunk_length,
+            message,
+        )
+        self.stream_running = True
+        self.stream_decimation = decimation
+        self.stream_channels = channels
+
+    def configure_iq(self, *args: object, **kwargs: object) -> None:
+        raise NotImplementedError("Native IQ support is planned for diamondlev.fpga")
+
+    def configure_pid(self, *args: object, **kwargs: object) -> None:
+        raise NotImplementedError("Native PID support is planned for diamondlev.fpga")
+
+    def configure_asg(
+        self,
+        module: str = "asg0",
+        waveform: str = "sin",
+        frequency_hz: float = 1000.0,
+        amplitude_v: float = 0.1,
+        offset_v: float = 0.0,
+        output_direct: str = "out1",
+        trigger_source: str = "immediately",
+        start_phase_deg: float = 0.0,
+        **_: object,
+    ) -> None:
+        # The current board server supports immediate continuous output on OUT1/OUT2.
+        # trigger_source is accepted for GUI compatibility and ignored unless future
+        # triggered/burst ASG support is added.
+        if output_direct in ("", "off", None):
+            output = "out1" if str(module).lower() in ("asg0", "out1") else "out2"
+        else:
+            output = str(output_direct).lower()
+        if output == "both":
+            # Keep the GUI safe: the laser modulation page is intended for OUT1.
+            output = "out1"
+        message = self.client.set_asg(
+            output=output,
+            waveform=str(waveform).lower(),
+            frequency_hz=float(frequency_hz),
+            amplitude_v=float(amplitude_v),
+            offset_v=float(offset_v),
+            phase_deg=float(start_phase_deg),
+        )
+        logger.info(
+            "native fpga asg configured output=%s waveform=%s frequency_hz=%s amplitude_v=%s offset_v=%s phase_deg=%s message=%s",
+            output,
+            waveform,
+            frequency_hz,
+            amplitude_v,
+            offset_v,
+            start_phase_deg,
+            message,
+        )
+
+    def stop_asg(self, module: str = "asg0", output_direct: str | None = None, **_: object) -> None:
+        output = output_direct or ("out1" if str(module).lower() in ("asg0", "out1") else "out2")
+        message = self.client.stop_asg(str(output).lower())
+        logger.info("native fpga asg stopped output=%s message=%s", output, message)
