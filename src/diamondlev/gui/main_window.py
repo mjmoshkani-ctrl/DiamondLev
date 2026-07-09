@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import csv
 import logging
+import socket
 import time
 from collections import deque
 from pathlib import Path
@@ -43,6 +44,17 @@ SCPI_NOT_RUNNING_MESSAGE = (
     "Red Pitaya reachable but SCPI server is not running. "
     "Start redpitaya_scpi on the board."
 )
+NATIVE_SERVER_LOG_PATH = "/tmp/diamondlev_server.log"
+NATIVE_SERVER_START_COMMAND = (
+    "sh -lc '"
+    "if pgrep -f \"diamondlev_server.*2222\" >/dev/null 2>&1; then exit 0; fi; "
+    "if [ -x /root/redpitaya_server/diamondlev_server ]; then "
+    "cd /root/redpitaya_server && nohup ./diamondlev_server 2222 >>/tmp/diamondlev_server.log 2>&1 & "
+    "elif [ -x /root/diamondlev_server ]; then "
+    "cd /root && nohup ./diamondlev_server 2222 >>/tmp/diamondlev_server.log 2>&1 & "
+    "else exit 127; fi"
+    "'"
+)
 LASER_ENABLE_PIN = "DIO1_P"
 MAX_TIME_PLOT_SAMPLES = 20000
 MAX_PHASE_POINTS = 5000
@@ -53,6 +65,9 @@ ACQUISITION_STALL_S = 5.0
 MAX_TREND_POINTS = 20000
 MAX_LIVE_ROLLING_POINTS = 50000
 LASER_POWER_MW_PER_V = 2.50 / 0.460
+PROJECT_DEFAULT_REDPITAYA_HOST = "169.254.101.38"
+NATIVE_SSH_DEFAULT_USERNAME = "root"
+NATIVE_SSH_DEFAULT_PASSWORD = "root"
 
 
 logger = logging.getLogger("diamondlev")
@@ -111,7 +126,12 @@ class RedPitayaStartupWorker(QObject):
             timeout=self.timeout_s,
         )
         if not ok:
-            self.finished.emit(False, f"Failed to start SCPI: {message}", None)
+            self.finished.emit(
+                False,
+                f"Failed to start SCPI as {self.username or 'default'}@{self.host}: {message}. "
+                "For Native FPGA acquisition, select Backend = Native FPGA scope and press Start.",
+                None,
+            )
             return
 
         deadline = time.time() + self.timeout_s
@@ -140,6 +160,120 @@ class RedPitayaStartupWorker(QObject):
         except Exception as exc:
             logger.exception("SCPI connect/configure failed")
             self.finished.emit(False, f"Connection failed: {exc}", None)
+
+
+class NativeServerStartupWorker(QObject):
+    status = pyqtSignal(str)
+    finished = pyqtSignal(bool, str)
+
+    def __init__(
+        self,
+        host: str,
+        username: str | None = None,
+        password: str | None = None,
+        key_filename: str | None = None,
+        command: str = NATIVE_SERVER_START_COMMAND,
+        port: int = DEFAULT_MONITOR_PORT,
+        timeout_s: float = 8.0,
+        initial_checks: int = 3,
+        start_attempts: int = 4,
+        poll_after_start_s: float = 12.0,
+    ) -> None:
+        super().__init__()
+        self.host = host
+        self.username = username
+        self.password = password
+        self.key_filename = key_filename
+        self.command = command
+        self.port = port
+        self.timeout_s = timeout_s
+        self.initial_checks = initial_checks
+        self.start_attempts = start_attempts
+        self.poll_after_start_s = max(poll_after_start_s, timeout_s * 1.5)
+
+    @pyqtSlot()
+    def run(self) -> None:
+        try:
+            ok, message = self._ensure_running()
+            self.finished.emit(ok, message)
+        except Exception as exc:
+            logger.exception("native server startup worker failed")
+            self.finished.emit(False, f"Native FPGA startup failed: {exc}")
+
+    def _ensure_running(self) -> tuple[bool, str]:
+        for check_index in range(self.initial_checks):
+            self.status.emit(
+                f"Checking native FPGA server ({check_index + 1}/{self.initial_checks})..."
+            )
+            if self._ping_server(timeout_s=1.2):
+                return True, f"Native FPGA server ready on {self.host}:{self.port}"
+            time.sleep(0.35)
+
+        self.status.emit(f"Native FPGA server not ready; checking SSH as {self.username or 'default'}...")
+        if not RedPitaya.test_port(self.host, port=22, timeout=2.0):
+            return (
+                False,
+                f"Native FPGA server is not responding on port {self.port}, and SSH is unavailable.",
+            )
+
+        last_message = ""
+        for attempt in range(self.start_attempts):
+            self.status.emit(
+                f"Starting native FPGA server over SSH as {self.username or 'default'} ({attempt + 1}/{self.start_attempts})..."
+            )
+            ok, message = RedPitaya.start_redpitaya_scpi(
+                self.host,
+                username=self.username,
+                password=self.password,
+                key_filename=self.key_filename,
+                command=self.command,
+                timeout=self.timeout_s,
+            )
+            last_message = message
+            if not ok:
+                logger.warning(
+                    "native server SSH start command failed attempt=%s/%s: %s",
+                    attempt + 1,
+                    self.start_attempts,
+                    message,
+                )
+                time.sleep(0.75)
+                continue
+
+            deadline = time.monotonic() + self.poll_after_start_s
+            poll_count = 0
+            while time.monotonic() < deadline:
+                poll_count += 1
+                self.status.emit(
+                    f"Waiting for native FPGA PING "
+                    f"(start {attempt + 1}/{self.start_attempts}, check {poll_count})..."
+                )
+                if self._ping_server(timeout_s=1.2):
+                    return (
+                        True,
+                        f"Native FPGA server ready after {attempt + 1} SSH start command(s)",
+                    )
+                time.sleep(0.75)
+
+        if self._ping_server(timeout_s=1.5):
+            return True, f"Native FPGA server ready on {self.host}:{self.port}"
+
+        return (
+            False,
+            "Native FPGA server did not become ready after repeated SSH start attempts. "
+            f"Last SSH result: {last_message or 'no response'}. "
+            f"Check {NATIVE_SERVER_LOG_PATH} on the Red Pitaya.",
+        )
+
+    def _ping_server(self, timeout_s: float = 1.0) -> bool:
+        try:
+            with socket.create_connection((self.host, self.port), timeout=timeout_s) as sock:
+                sock.settimeout(timeout_s)
+                sock.sendall(b"PING\n")
+                response = sock.recv(64)
+            return response.strip() == b"PONG"
+        except OSError:
+            return False
 
 
 class CsvLogWorker(QObject):
@@ -631,8 +765,12 @@ class DiamondLevMainWindow(QMainWindow):
         self.worker: AcquisitionWorker | None = None
         self.thread: QThread | None = None
         self.fast_backend: NativeFpgaBackend | None = None
+        self.native_server_ready = False
         self.startup_worker: RedPitayaStartupWorker | None = None
         self.startup_thread: QThread | None = None
+        self.native_startup_worker: NativeServerStartupWorker | None = None
+        self.native_startup_thread: QThread | None = None
+        self._native_start_requested_acquisition = False
         self.spectrum_worker: SpectrumProcessingWorker | None = None
         self.spectrum_thread: QThread | None = None
         self.live_spectrum_worker: LiveSpectrumWorker | None = None
@@ -672,9 +810,10 @@ class DiamondLevMainWindow(QMainWindow):
         self.spectrum_ch2_chunks: deque[np.ndarray] = deque()
         self.spectrum_avg_amps_ch1: deque[np.ndarray] = deque(maxlen=4)
         self.spectrum_avg_amps_ch2: deque[np.ndarray] = deque(maxlen=4)
-        self.default_redpitaya_host = DEFAULT_HOST
+        self.default_redpitaya_host = PROJECT_DEFAULT_REDPITAYA_HOST
         self.redpitaya_port = 5000
         self.scpi_start_command = DEFAULT_SCPI_START_COMMAND
+        self.native_server_start_command = NATIVE_SERVER_START_COMMAND
         self.ssh_username: str | None = None
         self.ssh_password: str | None = None
         self.ssh_key_filename: str | None = None
@@ -698,6 +837,8 @@ class DiamondLevMainWindow(QMainWindow):
 
         self._build_ui()
         self._apply_style()
+        self.start_btn.setEnabled(True)
+        self.stop_btn.setEnabled(False)
         self._sync_view_run_buttons()
         self.update_spectrum_settings()
         self._sync_indicators()
@@ -970,6 +1111,7 @@ class DiamondLevMainWindow(QMainWindow):
 
         self.connection_state_label = self._value_row(layout, "Status", "Disconnected")
         self.scpi_state_label = self._value_row(layout, "SCPI", "Unknown")
+        self.native_state_label = self._value_row(layout, "Native FPGA", "Unknown")
         return box
 
     def _build_laser_panel(self) -> QGroupBox:
@@ -1647,13 +1789,13 @@ class DiamondLevMainWindow(QMainWindow):
         tab = QWidget()
         layout = QVBoxLayout(tab)
         layout.addWidget(self._settings_group("Red Pitaya", [
-            "Default SCPI endpoint: 169.254.73.4:5000",
+            "Default Red Pitaya endpoint: 169.254.101.38",
             "Connect performs a port-5000 health check before opening the SCPI client.",
             "Acquisition uses ACQ:RST, ACQ:DEC, ACQ:START, and ACQ:TRIG NOW.",
         ]))
         layout.addWidget(self._settings_group("Native FPGA Modules", [
             "Native DiamondLev board-server protocol is used for fast scope; ASG, IQ, and PID are planned in diamondlev.fpga.",
-            "Board server source lives in redpitaya_server/ and listens on TCP port 2222.",
+            "GUI starts diamondlev_server over SSH when TCP port 2222 is not ready.",
             "Laser modulation is routed to OUT1 with a +/-1 V software limit.",
             "Lock-In input defaults to In1/In2 detector channels and can sync frequency from modulation.",
         ]))
@@ -1806,10 +1948,23 @@ class DiamondLevMainWindow(QMainWindow):
 
     def connect_rp(self) -> None:
         host = self.ip_box.text().strip()
+        if not host:
+            QMessageBox.warning(self, "Missing Red Pitaya IP", "Enter the Red Pitaya IP address.")
+            return
+
+        # Native FPGA does not require the Red Pitaya SCPI server. The web UI being
+        # reachable proves the board IP is correct, but SCPI/native/SSH are separate
+        # services. When Native FPGA is selected, Connect should bring up the
+        # DiamondLev native server instead of blocking on SCPI.
+        if str(self.backend_box.currentData()) == "native_fpga":
+            self.connect_btn.setEnabled(False)
+            self._ensure_native_server_async(start_acquisition_after_ready=False)
+            return
+
         if self.startup_thread is not None:
             return
         self.connect_btn.setEnabled(False)
-        self.status_bar.setText("Checking Red Pitaya...")
+        self.status_bar.setText("Checking Red Pitaya SCPI...")
         self._sync_indicators(scpi_state="Checking")
 
         self.startup_worker = RedPitayaStartupWorker(
@@ -1865,6 +2020,89 @@ class DiamondLevMainWindow(QMainWindow):
         self.startup_worker = None
         self.startup_thread = None
 
+    def _native_ssh_username(self) -> str:
+        """Return the SSH username used only for the native Red Pitaya server."""
+        configured = (self.ssh_username or "").strip()
+        if configured == NATIVE_SSH_DEFAULT_USERNAME:
+            return configured
+        return NATIVE_SSH_DEFAULT_USERNAME
+
+    def _native_ssh_password(self) -> str | None:
+        """Return the SSH password used only for the native Red Pitaya server."""
+        configured = (self.ssh_username or "").strip()
+        if configured == NATIVE_SSH_DEFAULT_USERNAME:
+            return self.ssh_password or NATIVE_SSH_DEFAULT_PASSWORD
+        return NATIVE_SSH_DEFAULT_PASSWORD
+
+    def _ensure_native_server_async(self, start_acquisition_after_ready: bool) -> None:
+        if self.native_startup_thread is not None:
+            self.status_bar.setText("Native FPGA startup already in progress")
+            return
+
+        host = self.ip_box.text().strip()
+        self._native_start_requested_acquisition = start_acquisition_after_ready
+        self.start_btn.setEnabled(False)
+        self.connect_btn.setEnabled(False)
+        self.native_server_ready = False
+        self._sync_indicators(native_state="Checking")
+        # Red Pitaya native board access is normally root over SSH.  Do not reuse a
+        # workstation username from the SCPI/startup config here; that is what caused
+        # errors like "mj@169.254.101.38: Permission denied".
+        native_username = self._native_ssh_username()
+        native_password = self._native_ssh_password()
+        native_key_filename = self.ssh_key_filename if native_username == self.ssh_username else None
+
+        self.native_startup_worker = NativeServerStartupWorker(
+            host,
+            username=native_username,
+            password=native_password,
+            key_filename=native_key_filename,
+            command=self.native_server_start_command,
+            port=DEFAULT_MONITOR_PORT,
+            timeout_s=self.ssh_timeout_s,
+        )
+        self.native_startup_thread = QThread(self)
+        self.native_startup_worker.moveToThread(self.native_startup_thread)
+        self.native_startup_thread.started.connect(self.native_startup_worker.run)
+        self.native_startup_worker.status.connect(self._handle_native_startup_status)
+        self.native_startup_worker.finished.connect(self._finish_native_startup)
+        self.native_startup_worker.finished.connect(self.native_startup_thread.quit)
+        self.native_startup_worker.finished.connect(self.native_startup_worker.deleteLater)
+        self.native_startup_thread.finished.connect(self.native_startup_thread.deleteLater)
+        self.native_startup_thread.finished.connect(self._clear_native_startup_thread)
+        self.native_startup_thread.start()
+
+    def _handle_native_startup_status(self, message: str) -> None:
+        self.status_bar.setText(f"{message} | Laser {'ON' if self.laser_on else 'OFF'}")
+        if "Starting" in message or "Waiting" in message:
+            self._sync_indicators(native_state="Starting")
+        elif "Checking" in message:
+            self._sync_indicators(native_state="Checking")
+
+    def _finish_native_startup(self, ok: bool, message: str) -> None:
+        self.start_btn.setEnabled(True)
+        self.connect_btn.setEnabled(True)
+        if not ok:
+            self.native_server_ready = False
+            self.status_bar.setText(message)
+            self.system_label.setText("Native fault\nv0.1")
+            self._sync_indicators(native_state="Error")
+            self._native_start_requested_acquisition = False
+            return
+
+        self.native_server_ready = True
+        self.status_bar.setText(message)
+        self.system_label.setText("Native ready\nv0.1")
+        self._sync_indicators(scpi_state="Not used" if self.rp is None else None, native_state="Ready")
+        should_start = self._native_start_requested_acquisition
+        self._native_start_requested_acquisition = False
+        if should_start:
+            self._start_acquisition_core(native_ready_message=message)
+
+    def _clear_native_startup_thread(self) -> None:
+        self.native_startup_worker = None
+        self.native_startup_thread = None
+
     def _load_redpitaya_startup_config(self) -> None:
         config_path = Path.cwd() / "config" / "default.yaml"
         if not config_path.exists():
@@ -1883,6 +2121,9 @@ class DiamondLevMainWindow(QMainWindow):
         self.scpi_start_command = str(
             redpitaya.get("scpi_start_command", self.scpi_start_command)
         )
+        self.native_server_start_command = str(
+            redpitaya.get("native_server_start_command", self.native_server_start_command)
+        )
         self.ssh_username = ssh.get("username") or None
         self.ssh_password = ssh.get("password") or None
         self.ssh_key_filename = ssh.get("key_filename") or None
@@ -1891,6 +2132,10 @@ class DiamondLevMainWindow(QMainWindow):
     def disconnect_rp(self) -> None:
         self.stop_acquisition()
         self.stop_slow_monitor()
+        self._native_start_requested_acquisition = False
+        self.native_server_ready = False
+        if self.native_startup_thread is not None:
+            self.native_startup_thread.quit()
         if self.rp:
             self.status_bar.setText("Disconnecting | Laser OFF")
             self.laser_on = False
@@ -1903,66 +2148,87 @@ class DiamondLevMainWindow(QMainWindow):
             self.update_laser_button_state()
 
     def start_acquisition(self) -> None:
-        if self.rp is None or not self.rp.is_connected:
-            QMessageBox.warning(self, "No Red Pitaya", "Connect to Red Pitaya first.")
-            return
         if self.thread is not None:
             self.status_bar.setText("Live acquisition already running")
             return
 
         backend_name = str(self.backend_box.currentData())
+        if backend_name == "native_fpga":
+            self._ensure_native_server_async(start_acquisition_after_ready=True)
+            return
+
+        if self.rp is None or not self.rp.is_connected:
+            QMessageBox.warning(self, "No Red Pitaya SCPI", "Connect to Red Pitaya SCPI first, or select Native FPGA backend.")
+            return
+
+        self._start_acquisition_core()
+
+    def _start_acquisition_core(self, native_ready_message: str = "") -> None:
+        if self.thread is not None:
+            self.status_bar.setText("Live acquisition already running")
+            return
+
+        backend_name = str(self.backend_box.currentData())
+        if backend_name != "native_fpga" and (self.rp is None or not self.rp.is_connected):
+            QMessageBox.warning(self, "No Red Pitaya SCPI", "Connect to Red Pitaya SCPI first, or select Native FPGA backend.")
+            return
+
         acquisition_backend: object = self.rp
-        backend_status = ""
+        backend_status = native_ready_message
         self.fast_backend = None
+
         if backend_name == "native_fpga":
             host = self.ip_box.text().strip()
-            if not RedPitaya.test_port(host, port=DEFAULT_MONITOR_PORT, timeout=0.4):
-                backend_status = (
-                    "Native FPGA unavailable: DiamondLev board server is not running on port 2222. "
-                    "Build and start redpitaya_server/diamondlev_server on the Red Pitaya."
-                )
-                logger.warning(
-                    "native FPGA unavailable host=%s port=%s; using SCPI fallback: %s",
-                    host,
-                    DEFAULT_MONITOR_PORT,
-                    backend_status,
-                )
-                self._select_backend("scpi")
-                backend_name = "scpi"
-                self.status_bar.setText(backend_status)
-            else:
-                try:
-                    self.fast_backend = NativeFpgaBackend(host=host)
-                    self.fast_backend.connect()
-                    acquisition_backend = self.fast_backend
+            try:
+                self.fast_backend = NativeFpgaBackend(host=host)
+                self.fast_backend.connect()
+                acquisition_backend = self.fast_backend
+                if self.fast_backend.startup_message:
                     backend_status = self.fast_backend.startup_message
-                    if backend_status:
-                        logger.info("native fpga startup status: %s", backend_status)
-                except NativeFpgaError as exc:
-                    self.fast_backend = None
-                    logger.warning("native FPGA connection failed; falling back to SCPI: %s", exc)
-                    self._select_backend("scpi")
-                    backend_name = "scpi"
-                    backend_status = f"Native FPGA connection failed: {exc}; using SCPI fallback"
-                    self.status_bar.setText(backend_status)
-                except Exception as exc:
-                    self.fast_backend = None
-                    logger.exception("native FPGA unexpected failure; falling back to SCPI")
-                    self._select_backend("scpi")
-                    backend_name = "scpi"
-                    backend_status = f"Native FPGA failed ({exc}); using SCPI fallback"
-                    self.status_bar.setText(backend_status)
+                self._sync_indicators(native_state="Streaming")
+                if backend_status:
+                    logger.info("native fpga startup status: %s", backend_status)
+            except NativeFpgaError as exc:
+                self.fast_backend = None
+                logger.warning("native FPGA connection failed after startup: %s", exc)
+                self._sync_indicators(native_state="Error")
+                QMessageBox.warning(
+                    self,
+                    "Native FPGA unavailable",
+                    f"Native FPGA server was started, but the GUI could not connect: {exc}",
+                )
+                self.status_bar.setText(f"Native FPGA connection failed: {exc}")
+                return
+            except Exception as exc:
+                self.fast_backend = None
+                logger.exception("native FPGA unexpected failure after startup")
+                self._sync_indicators(native_state="Error")
+                QMessageBox.warning(
+                    self,
+                    "Native FPGA error",
+                    f"Native FPGA acquisition could not start: {exc}",
+                )
+                self.status_bar.setText(f"Native FPGA failed: {exc}")
+                return
 
         settings = AcquisitionSettings(
             decimation=int(self.dec_box.currentData()),
             update_ms=self.acquisition_interval_ms,
-            read_ch1=True,
-            read_ch2=True,
+            read_ch1=self.ch1_check.isChecked(),
+            read_ch2=self.ch2_check.isChecked(),
             backend=backend_name,
             scope_trigger_source=str(self.scope_trigger_box.currentData()),
             scope_trigger_level_v=float(self.scope_trigger_level_box.value()) / 1000.0,
             scope_average=self.scope_average_check.isChecked(),
         )
+        if not settings.read_ch1 and not settings.read_ch2:
+            QMessageBox.warning(self, "No channels selected", "Select In1, In2, or both.")
+            if self.fast_backend is not None:
+                self.fast_backend.close()
+                self.fast_backend = None
+            self._sync_indicators(native_state="Ready" if backend_name == "native_fpga" else None)
+            return
+
         self.worker = AcquisitionWorker(acquisition_backend, settings)
         self.thread = QThread(self)
         self.worker.moveToThread(self.thread)
@@ -1978,6 +2244,8 @@ class DiamondLevMainWindow(QMainWindow):
         self.thread.finished.connect(self.thread.deleteLater)
         self.thread.finished.connect(self._clear_acquisition_thread)
 
+        self.start_btn.setEnabled(False)
+        self.stop_btn.setEnabled(True)
         self.thread.start()
         self.last_frame_time = time.monotonic()
         status = f"Live acquisition running ({backend_name}) | Laser {'ON' if self.laser_on else 'OFF'}"
@@ -1985,10 +2253,12 @@ class DiamondLevMainWindow(QMainWindow):
             status = f"{status} | {backend_status}"
         self.status_bar.setText(status)
         logger.info(
-            "acquisition start backend=%s interval_ms=%s decimation=%s",
+            "acquisition start backend=%s interval_ms=%s decimation=%s ch1=%s ch2=%s",
             backend_name,
             self.acquisition_interval_ms,
             settings.decimation,
+            settings.read_ch1,
+            settings.read_ch2,
         )
 
     def stop_acquisition(self) -> None:
@@ -2000,11 +2270,16 @@ class DiamondLevMainWindow(QMainWindow):
             self.thread.quit()
 
     def _clear_acquisition_thread(self) -> None:
+        used_native = self.fast_backend is not None
         self.worker = None
         self.thread = None
         if self.fast_backend is not None:
             self.fast_backend.close()
             self.fast_backend = None
+        self.start_btn.setEnabled(True)
+        self.stop_btn.setEnabled(False)
+        if used_native:
+            self._sync_indicators(native_state="Ready")
         logger.info("acquisition stopped")
 
     def _select_backend(self, backend_name: str) -> None:
@@ -2902,13 +3177,23 @@ class DiamondLevMainWindow(QMainWindow):
         ch1_rms: float | None = None,
         ch2_rms: float | None = None,
         scpi_state: str | None = None,
+        native_state: str | None = None,
     ) -> None:
-        connected = self.rp is not None and self.rp.is_connected
-        self.connection_state_label.setText("Connected" if connected else "Disconnected")
+        scpi_connected = self.rp is not None and self.rp.is_connected
+        native_connected = bool(getattr(self, "native_server_ready", False))
+        connected = scpi_connected or native_connected
+        if scpi_connected:
+            self.connection_state_label.setText("SCPI connected")
+        elif native_connected:
+            self.connection_state_label.setText("Native connected")
+        else:
+            self.connection_state_label.setText("Disconnected")
         if scpi_state is not None:
             self.scpi_state_label.setText(scpi_state)
-        elif connected:
+        elif scpi_connected:
             self.scpi_state_label.setText("Running")
+        if native_state is not None and hasattr(self, "native_state_label"):
+            self.native_state_label.setText(native_state)
         self.monitor_pd_value.setText(self._format_monitor_pd(self.latest_ain))
         self.lp11x_rms_value.setText(self._format_detector_rms(ch1_rms))
         self.lp11y_rms_value.setText(self._format_detector_rms(ch2_rms))
@@ -2958,6 +3243,9 @@ class DiamondLevMainWindow(QMainWindow):
         if self.slow_monitor_thread:
             self.slow_monitor_thread.quit()
             self.slow_monitor_thread.wait(1000)
+        if self.native_startup_thread:
+            self.native_startup_thread.quit()
+            self.native_startup_thread.wait(1000)
         if self.rp:
             self.rp.close()
         self.log_stop_requested.emit()
