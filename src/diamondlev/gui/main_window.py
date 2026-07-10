@@ -2,7 +2,6 @@ from __future__ import annotations
 
 import csv
 import logging
-import socket
 import time
 from collections import deque
 from pathlib import Path
@@ -44,17 +43,6 @@ SCPI_NOT_RUNNING_MESSAGE = (
     "Red Pitaya reachable but SCPI server is not running. "
     "Start redpitaya_scpi on the board."
 )
-NATIVE_SERVER_LOG_PATH = "/tmp/diamondlev_server.log"
-NATIVE_SERVER_START_COMMAND = (
-    "sh -lc '"
-    "if pgrep -f \"diamondlev_server.*2222\" >/dev/null 2>&1; then exit 0; fi; "
-    "if [ -x /root/redpitaya_server/diamondlev_server ]; then "
-    "cd /root/redpitaya_server && nohup ./diamondlev_server 2222 >>/tmp/diamondlev_server.log 2>&1 & "
-    "elif [ -x /root/diamondlev_server ]; then "
-    "cd /root && nohup ./diamondlev_server 2222 >>/tmp/diamondlev_server.log 2>&1 & "
-    "else exit 127; fi"
-    "'"
-)
 LASER_ENABLE_PIN = "DIO1_P"
 MAX_TIME_PLOT_SAMPLES = 20000
 MAX_PHASE_POINTS = 5000
@@ -65,9 +53,6 @@ ACQUISITION_STALL_S = 5.0
 MAX_TREND_POINTS = 20000
 MAX_LIVE_ROLLING_POINTS = 50000
 LASER_POWER_MW_PER_V = 2.50 / 0.460
-PROJECT_DEFAULT_REDPITAYA_HOST = "169.254.101.38"
-NATIVE_SSH_DEFAULT_USERNAME = "root"
-NATIVE_SSH_DEFAULT_PASSWORD = "root"
 
 
 logger = logging.getLogger("diamondlev")
@@ -79,6 +64,12 @@ if not logger.handlers:
 
 
 class RedPitayaStartupWorker(QObject):
+    """Connect to the DiamondLev native server.
+
+    This worker intentionally does not use SCPI.  It validates the native
+    server with PING/IDN and returns a connected NativeFpgaBackend object.
+    """
+
     status = pyqtSignal(str)
     finished = pyqtSignal(bool, str, object)
 
@@ -88,192 +79,43 @@ class RedPitayaStartupWorker(QObject):
         username: str | None = None,
         password: str | None = None,
         key_filename: str | None = None,
-        command: str = DEFAULT_SCPI_START_COMMAND,
-        scpi_port: int = 5000,
+        command: str = "",
+        scpi_port: int = DEFAULT_MONITOR_PORT,
         timeout_s: float = 8.0,
     ) -> None:
         super().__init__()
         self.host = host
-        self.username = username
-        self.password = password
-        self.key_filename = key_filename
-        self.command = command
-        self.scpi_port = scpi_port
+        self.port = scpi_port if scpi_port != 5000 else DEFAULT_MONITOR_PORT
         self.timeout_s = timeout_s
 
     @pyqtSlot()
     def run(self) -> None:
-        self.status.emit("Checking SCPI...")
-        if RedPitaya.test_port(self.host, port=self.scpi_port, timeout=1.0):
-            self.status.emit("SCPI connected")
-            self._connect_scpi()
-            return
-
-        self.status.emit("SCPI not running")
-        if not RedPitaya.test_port(self.host, port=22, timeout=2.0):
-            self.status.emit("SSH unavailable")
-            self.finished.emit(False, "SCPI not reachable; SSH also unavailable", None)
-            return
-
-        self.status.emit("Red Pitaya reachable, SCPI not running")
-        self.status.emit("Starting SCPI server...")
-        ok, message = RedPitaya.start_redpitaya_scpi(
-            self.host,
-            username=self.username,
-            password=self.password,
-            key_filename=self.key_filename,
-            command=self.command,
-            timeout=self.timeout_s,
-        )
-        if not ok:
+        backend: NativeFpgaBackend | None = None
+        try:
+            self.status.emit("Checking native server...")
+            backend = NativeFpgaBackend(
+                host=self.host,
+                port=self.port,
+                timeout_s=max(1.0, min(3.0, self.timeout_s)),
+            )
+            backend.connect()
+            ident = backend.identify()
+            try:
+                ain0 = backend.read_slow(0)
+                self.status.emit(f"Native server ready | AIN0 {ain0:.4g} V")
+            except Exception:
+                logger.exception("native AIN0 probe failed")
+                self.status.emit("Native server ready | AIN0 unavailable")
+            self.finished.emit(True, f"Native connected | {ident}", backend)
+        except Exception as exc:
+            logger.exception("native server connect failed")
+            if backend is not None:
+                backend.close()
             self.finished.emit(
                 False,
-                f"Failed to start SCPI as {self.username or 'default'}@{self.host}: {message}. "
-                "For Native FPGA acquisition, select Backend = Native FPGA scope and press Start.",
+                f"Native server not reachable on {self.host}:{self.port}: {exc}",
                 None,
             )
-            return
-
-        deadline = time.time() + self.timeout_s
-        while time.time() < deadline:
-            if RedPitaya.test_port(self.host, port=self.scpi_port, timeout=1.0):
-                self.status.emit("SCPI running")
-                self._connect_scpi()
-                return
-            time.sleep(0.25)
-
-        self.finished.emit(False, "Failed to start SCPI", None)
-
-    def _connect_scpi(self) -> None:
-        try:
-            rp = RedPitaya(self.host, port=self.scpi_port, timeout=3.0)
-            rp.connect()
-            ident = "Connected"
-            try:
-                ident = rp.identify()
-            except Exception:
-                logger.exception("SCPI identify failed")
-            rp.configure_dio_output(LASER_ENABLE_PIN)
-            rp.set_dio(LASER_ENABLE_PIN, False)
-            logger.info("connect end host=%s ident=%s", self.host, ident)
-            self.finished.emit(True, f"SCPI connected | {ident}", rp)
-        except Exception as exc:
-            logger.exception("SCPI connect/configure failed")
-            self.finished.emit(False, f"Connection failed: {exc}", None)
-
-
-class NativeServerStartupWorker(QObject):
-    status = pyqtSignal(str)
-    finished = pyqtSignal(bool, str)
-
-    def __init__(
-        self,
-        host: str,
-        username: str | None = None,
-        password: str | None = None,
-        key_filename: str | None = None,
-        command: str = NATIVE_SERVER_START_COMMAND,
-        port: int = DEFAULT_MONITOR_PORT,
-        timeout_s: float = 8.0,
-        initial_checks: int = 3,
-        start_attempts: int = 4,
-        poll_after_start_s: float = 12.0,
-    ) -> None:
-        super().__init__()
-        self.host = host
-        self.username = username
-        self.password = password
-        self.key_filename = key_filename
-        self.command = command
-        self.port = port
-        self.timeout_s = timeout_s
-        self.initial_checks = initial_checks
-        self.start_attempts = start_attempts
-        self.poll_after_start_s = max(poll_after_start_s, timeout_s * 1.5)
-
-    @pyqtSlot()
-    def run(self) -> None:
-        try:
-            ok, message = self._ensure_running()
-            self.finished.emit(ok, message)
-        except Exception as exc:
-            logger.exception("native server startup worker failed")
-            self.finished.emit(False, f"Native FPGA startup failed: {exc}")
-
-    def _ensure_running(self) -> tuple[bool, str]:
-        for check_index in range(self.initial_checks):
-            self.status.emit(
-                f"Checking native FPGA server ({check_index + 1}/{self.initial_checks})..."
-            )
-            if self._ping_server(timeout_s=1.2):
-                return True, f"Native FPGA server ready on {self.host}:{self.port}"
-            time.sleep(0.35)
-
-        self.status.emit(f"Native FPGA server not ready; checking SSH as {self.username or 'default'}...")
-        if not RedPitaya.test_port(self.host, port=22, timeout=2.0):
-            return (
-                False,
-                f"Native FPGA server is not responding on port {self.port}, and SSH is unavailable.",
-            )
-
-        last_message = ""
-        for attempt in range(self.start_attempts):
-            self.status.emit(
-                f"Starting native FPGA server over SSH as {self.username or 'default'} ({attempt + 1}/{self.start_attempts})..."
-            )
-            ok, message = RedPitaya.start_redpitaya_scpi(
-                self.host,
-                username=self.username,
-                password=self.password,
-                key_filename=self.key_filename,
-                command=self.command,
-                timeout=self.timeout_s,
-            )
-            last_message = message
-            if not ok:
-                logger.warning(
-                    "native server SSH start command failed attempt=%s/%s: %s",
-                    attempt + 1,
-                    self.start_attempts,
-                    message,
-                )
-                time.sleep(0.75)
-                continue
-
-            deadline = time.monotonic() + self.poll_after_start_s
-            poll_count = 0
-            while time.monotonic() < deadline:
-                poll_count += 1
-                self.status.emit(
-                    f"Waiting for native FPGA PING "
-                    f"(start {attempt + 1}/{self.start_attempts}, check {poll_count})..."
-                )
-                if self._ping_server(timeout_s=1.2):
-                    return (
-                        True,
-                        f"Native FPGA server ready after {attempt + 1} SSH start command(s)",
-                    )
-                time.sleep(0.75)
-
-        if self._ping_server(timeout_s=1.5):
-            return True, f"Native FPGA server ready on {self.host}:{self.port}"
-
-        return (
-            False,
-            "Native FPGA server did not become ready after repeated SSH start attempts. "
-            f"Last SSH result: {last_message or 'no response'}. "
-            f"Check {NATIVE_SERVER_LOG_PATH} on the Red Pitaya.",
-        )
-
-    def _ping_server(self, timeout_s: float = 1.0) -> bool:
-        try:
-            with socket.create_connection((self.host, self.port), timeout=timeout_s) as sock:
-                sock.settimeout(timeout_s)
-                sock.sendall(b"PING\n")
-                response = sock.recv(64)
-            return response.strip() == b"PONG"
-        except OSError:
-            return False
 
 
 class CsvLogWorker(QObject):
@@ -293,14 +135,18 @@ class CsvLogWorker(QObject):
             self.csv_writer = csv.writer(self.csv_file)
             self.csv_writer.writerow(
                 [
+                    "record_type",
                     "time",
                     "in1_mean_V",
                     "in1_rms_V",
                     "in2_mean_V",
                     "in2_rms_V",
                     "monitor_pd_voltage_V",
+                    "laser_power_mW",
                     "sample_rate_Hz",
                     "laser_state",
+                    "monitor_sample_index",
+                    "monitor_request_duration_s",
                 ]
             )
             self.status.emit(f"Logging to {filename}")
@@ -351,14 +197,24 @@ class SpectrumProcessingWorker(QObject):
         self.fmax = 200.0
         self.log_amplitude = True
         self.latest_fs = np.nan
+
+        # These buffers contain reconstructed, non-overlapping samples.
         self.ch1_chunks: deque[np.ndarray] = deque()
         self.ch2_chunks: deque[np.ndarray] = deque()
         self.avg_amps_ch1: deque[np.ndarray] = deque(maxlen=4)
         self.avg_amps_ch2: deque[np.ndarray] = deque(maxlen=4)
+
         self.collected_samples = 0
         self.collection_complete = False
         self.record_stride = 1
         self.armed = False
+
+        # Packet timing used to estimate how many genuinely new samples are
+        # present at the tail of each newest-chunk stream frame.
+        self._last_packet_timestamp: float | None = None
+        self._first_packet = True
+        self._duplicate_samples_discarded = 0
+        self._gap_events = 0
 
     @pyqtSlot(object)
     def update_settings(self, settings: object) -> None:
@@ -372,15 +228,20 @@ class SpectrumProcessingWorker(QObject):
             self.fmin = float(data["fmin"])
             self.fmax = float(data["fmax"])
             self.log_amplitude = bool(data["log_amplitude"])
-            self.avg_amps_ch1 = deque(self.avg_amps_ch1, maxlen=self.average_count)
-            self.avg_amps_ch2 = deque(self.avg_amps_ch2, maxlen=self.average_count)
+            self.avg_amps_ch1 = deque(
+                self.avg_amps_ch1, maxlen=self.average_count
+            )
+            self.avg_amps_ch2 = deque(
+                self.avg_amps_ch2, maxlen=self.average_count
+            )
             if self.duration_s != previous_duration:
                 self._reset_collection()
                 self._emit_clear()
             elif self.collection_complete:
                 self._emit_completed_fft()
             logger.info(
-                "spectrum settings duration=%s averaging=%s avg_count=%s window=%s span=%s-%s",
+                "spectrum settings duration=%s averaging=%s avg_count=%s "
+                "window=%s span=%s-%s",
                 self.duration_s,
                 self.averaging,
                 self.average_count,
@@ -409,7 +270,10 @@ class SpectrumProcessingWorker(QObject):
                 "elapsed_s": 0.0,
                 "duration_s": self.duration_s,
                 "progress_only": True,
-                "messages": [f"Collecting {self._format_seconds(self.duration_s)} record"],
+                "messages": [
+                    f"Collecting {self._format_seconds(self.duration_s)} "
+                    "contiguous record"
+                ],
             }
         )
         logger.info("spectrum collection start duration=%s", self.duration_s)
@@ -423,6 +287,10 @@ class SpectrumProcessingWorker(QObject):
         self.collection_complete = False
         self.record_stride = 1
         self.armed = False
+        self._last_packet_timestamp = None
+        self._first_packet = True
+        self._duplicate_samples_discarded = 0
+        self._gap_events = 0
 
     def _emit_clear(self) -> None:
         self.result_ready.emit(
@@ -439,29 +307,40 @@ class SpectrumProcessingWorker(QObject):
     def process_frame(self, packet: object) -> None:
         t0 = time.perf_counter()
         try:
-            if not self.armed:
-                return
-            if self.collection_complete:
+            if not self.armed or self.collection_complete:
                 return
 
             data = dict(packet)
-            ch1 = np.asarray(data.get("ch1", np.array([], dtype=float)), dtype=float)
-            ch2 = np.asarray(data.get("ch2", np.array([], dtype=float)), dtype=float)
+            ch1 = np.asarray(
+                data.get("ch1", np.array([], dtype=float)), dtype=float
+            )
+            ch2 = np.asarray(
+                data.get("ch2", np.array([], dtype=float)), dtype=float
+            )
             fs = float(data.get("fs", np.nan))
+            timestamp = float(data.get("timestamp", time.time()))
             if not np.isfinite(fs) or fs <= 0:
                 return
 
             self.latest_fs = fs
-            stride = self._record_stride(fs)
-            if self.collected_samples > 0 and stride != self.record_stride:
-                self._reset_collection()
-            self.record_stride = stride
+            frame_length = max(ch1.size, ch2.size)
+            if frame_length <= 0:
+                return
+
+            new_count = self._new_sample_count(
+                timestamp=timestamp,
+                fs=fs,
+                frame_length=frame_length,
+            )
+            if new_count <= 0:
+                return
 
             if ch1.size:
-                self.ch1_chunks.append(ch1[::stride].copy())
+                self.ch1_chunks.append(ch1[-min(new_count, ch1.size):].copy())
             if ch2.size:
-                self.ch2_chunks.append(ch2[::stride].copy())
-            self.collected_samples += max(ch1.size, ch2.size)
+                self.ch2_chunks.append(ch2[-min(new_count, ch2.size):].copy())
+
+            self.collected_samples += new_count
             if self._elapsed_s(fs) < self.duration_s:
                 self._emit_progress_only()
                 return
@@ -469,32 +348,112 @@ class SpectrumProcessingWorker(QObject):
             self.collection_complete = True
             self.armed = False
             result = self._compute_result_from_collection(fs)
-            logger.debug("fft time %.3f ms", (time.perf_counter() - t0) * 1000.0)
+            logger.debug(
+                "fft time %.3f ms", (time.perf_counter() - t0) * 1000.0
+            )
             self.result_ready.emit(result)
         except Exception as exc:
             self.error.emit(f"Spectrum worker error: {exc}")
             logger.exception("spectrum worker failed")
 
+    def _new_sample_count(
+        self,
+        timestamp: float,
+        fs: float,
+        frame_length: int,
+    ) -> int:
+        if self._first_packet or self._last_packet_timestamp is None:
+            self._first_packet = False
+            self._last_packet_timestamp = timestamp
+            return frame_length
+
+        dt = timestamp - self._last_packet_timestamp
+        self._last_packet_timestamp = timestamp
+
+        if not np.isfinite(dt) or dt <= 0:
+            return 0
+
+        estimated_new = max(1, int(round(dt * fs)))
+
+        if estimated_new < frame_length:
+            self._duplicate_samples_discarded += frame_length - estimated_new
+            return estimated_new
+
+        if estimated_new > frame_length:
+            # The stream API cannot recover samples older than the current
+            # newest frame. Mark the gap, but never duplicate the packet.
+            self._gap_events += 1
+            return frame_length
+
+        return frame_length
+
     def _emit_completed_fft(self) -> None:
         if not np.isfinite(self.latest_fs) or self.latest_fs <= 0:
             return
-        self.result_ready.emit(self._compute_result_from_collection(self.latest_fs))
+        self.result_ready.emit(
+            self._compute_result_from_collection(self.latest_fs)
+        )
 
     def _compute_result_from_collection(self, fs: float) -> dict[str, Any]:
         ch1_source = self._array_from_chunks(self.ch1_chunks)
         ch2_source = self._array_from_chunks(self.ch2_chunks)
-        fft_fs = fs / max(1, self.record_stride)
+
+        # Trim exactly to the requested duration.
+        target = max(1, int(round(self.duration_s * fs)))
+        if ch1_source.size > target:
+            ch1_source = ch1_source[:target]
+        if ch2_source.size > target:
+            ch2_source = ch2_source[:target]
+
+        max_source = max(ch1_source.size, ch2_source.size, 1)
+        stride = max(1, int(np.ceil(max_source / MAX_FFT_SAMPLES)))
+        self.record_stride = stride
+
+        if stride > 1:
+            ch1_source = self._filtered_decimate(ch1_source, stride)
+            ch2_source = self._filtered_decimate(ch2_source, stride)
+
+        fft_fs = fs / stride
         result = self._compute_result(ch1_source, ch2_source, fft_fs)
         result["progress"] = 100
         result["elapsed_s"] = self.duration_s
         result["complete"] = True
-        if self.record_stride > 1:
-            messages = list(result.get("messages", []))
-            messages.append(f"FFT record decimated x{self.record_stride}")
-            result["messages"] = messages
+        result["fft_df_hz"] = (
+            fft_fs / max(ch1_source.size, ch2_source.size, 1)
+        )
+
+        messages = list(result.get("messages", []))
+        if stride > 1:
+            messages.append(f"Filtered record decimation x{stride}")
+        if self._duplicate_samples_discarded:
+            messages.append(
+                f"Removed {self._duplicate_samples_discarded} overlapping samples"
+            )
+        if self._gap_events:
+            messages.append(f"Stream gaps detected: {self._gap_events}")
+        result["messages"] = messages
         return result
 
-    def _compute_result(self, ch1: np.ndarray, ch2: np.ndarray, fs: float) -> dict[str, Any]:
+    @staticmethod
+    def _filtered_decimate(values: np.ndarray, stride: int) -> np.ndarray:
+        arr = np.asarray(values, dtype=float)
+        if stride <= 1 or arr.size == 0:
+            return arr
+
+        # Boxcar low-pass followed by integer downsampling. This is much safer
+        # than arr[::stride] and is sufficient for the small integer factors
+        # used by these long records.
+        usable = (arr.size // stride) * stride
+        if usable <= 0:
+            return arr
+        return arr[:usable].reshape(-1, stride).mean(axis=1)
+
+    def _compute_result(
+        self,
+        ch1: np.ndarray,
+        ch2: np.ndarray,
+        fs: float,
+    ) -> dict[str, Any]:
         messages: list[str] = []
         result: dict[str, Any] = {
             "clear": False,
@@ -503,9 +462,10 @@ class SpectrumProcessingWorker(QObject):
             "f2": np.array([], dtype=float),
             "y2": np.array([], dtype=float),
             "progress": self._progress(),
-            "elapsed_s": self._elapsed_s(fs),
+            "elapsed_s": self._elapsed_s(self.latest_fs),
             "duration_s": self.duration_s,
         }
+
         if ch1.size > 8:
             f, amp = compute_fft(ch1, fs, window=self.window)
             if self.averaging:
@@ -515,7 +475,8 @@ class SpectrumProcessingWorker(QObject):
             result["y1"] = y_plot
             peak = find_peak(f, amp, self.fmin, self.fmax)
             if peak:
-                messages.append(f"In1 peak {peak[0]:.2f} Hz")
+                messages.append(f"In1 peak {peak[0]:.3f} Hz")
+
         if ch2.size > 8:
             f, amp = compute_fft(ch2, fs, window=self.window)
             if self.averaging:
@@ -525,21 +486,40 @@ class SpectrumProcessingWorker(QObject):
             result["y2"] = y_plot
             peak = find_peak(f, amp, self.fmin, self.fmax)
             if peak:
-                messages.append(f"In2 peak {peak[0]:.2f} Hz")
+                messages.append(f"In2 peak {peak[0]:.3f} Hz")
+
         n = max(ch1.size, ch2.size, 1)
         messages.append(f"FFT length {self._format_seconds(self.duration_s)}")
-        messages.append(f"df ~= {fs / n:.3f} Hz")
+        messages.append(f"df = {fs / n:.5g} Hz")
         result["messages"] = messages
         return result
 
-    def _plot_arrays(self, f: np.ndarray, amp: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
+    def _plot_arrays(
+        self,
+        f: np.ndarray,
+        amp: np.ndarray,
+    ) -> tuple[np.ndarray, np.ndarray]:
         mask = (f >= self.fmin) & (f <= self.fmax)
         f_plot = f[mask]
-        y_plot = 20 * np.log10(amp[mask] + 1e-18) if self.log_amplitude else amp[mask]
-        if f_plot.size > 4096:
-            step = int(np.ceil(f_plot.size / 4096))
-            f_plot = f_plot[::step]
-            y_plot = y_plot[::step]
+        y_plot = (
+            20 * np.log10(amp[mask] + 1e-18)
+            if self.log_amplitude
+            else amp[mask]
+        )
+
+        # Peak-preserving display reduction. Each output point represents the
+        # strongest spectral bin in its block instead of every nth bin.
+        if f_plot.size > 8192:
+            block = int(np.ceil(f_plot.size / 8192))
+            usable = (f_plot.size // block) * block
+            if usable > 0:
+                f_blocks = f_plot[:usable].reshape(-1, block)
+                y_blocks = y_plot[:usable].reshape(-1, block)
+                indices = np.argmax(y_blocks, axis=1)
+                rows = np.arange(y_blocks.shape[0])
+                f_plot = f_blocks[rows, indices]
+                y_plot = y_blocks[rows, indices]
+
         return f_plot, y_plot
 
     def _average(self, label: str, amp: np.ndarray) -> np.ndarray:
@@ -554,10 +534,6 @@ class SpectrumProcessingWorker(QObject):
         if not chunks:
             return np.array([], dtype=float)
         return np.concatenate(list(chunks))
-
-    def _record_stride(self, fs: float) -> int:
-        expected_samples = max(1, int(np.ceil(self.duration_s * fs)))
-        return max(1, int(np.ceil(expected_samples / MAX_FFT_SAMPLES)))
 
     def _elapsed_s(self, fs: float) -> float:
         if not np.isfinite(fs) or fs <= 0:
@@ -578,7 +554,10 @@ class SpectrumProcessingWorker(QObject):
                 "elapsed_s": self._elapsed_s(self.latest_fs),
                 "duration_s": self.duration_s,
                 "progress_only": True,
-                "messages": [f"Collecting {self._format_seconds(self.duration_s)} record"],
+                "messages": [
+                    f"Collecting {self._format_seconds(self.duration_s)} "
+                    "contiguous record"
+                ],
             }
         )
 
@@ -600,56 +579,180 @@ class LiveSpectrumWorker(QObject):
         self.window = "hann"
         self.last_update_s = 0.0
 
+        self.buffer_duration_s = 2.0
+        self.ch1_buffer: deque[np.ndarray] = deque()
+        self.ch2_buffer: deque[np.ndarray] = deque()
+        self.buffer_samples = 0
+        self.latest_fs = np.nan
+        self._last_packet_timestamp: float | None = None
+        self._first_packet = True
+
     @pyqtSlot(object)
     def process_frame(self, packet: object) -> None:
-        now = time.monotonic()
-        if now - self.last_update_s < LIVE_FFT_UPDATE_INTERVAL_S:
-            return
-        self.last_update_s = now
-
-        t0 = time.perf_counter()
         try:
             data = dict(packet)
             fs = float(data.get("fs", np.nan))
+            timestamp = float(data.get("timestamp", time.time()))
             if not np.isfinite(fs) or fs <= 0:
                 return
-            ch1 = self._limited_channel(data.get("ch1", np.array([], dtype=float)))
-            ch2 = self._limited_channel(data.get("ch2", np.array([], dtype=float)))
+
+            ch1 = np.asarray(
+                data.get("ch1", np.array([], dtype=float)), dtype=float
+            )
+            ch2 = np.asarray(
+                data.get("ch2", np.array([], dtype=float)), dtype=float
+            )
+            frame_length = max(ch1.size, ch2.size)
+            if frame_length <= 0:
+                return
+
+            if not np.isfinite(self.latest_fs) or not np.isclose(
+                fs, self.latest_fs, rtol=0, atol=1e-9
+            ):
+                self._reset(fs)
+
+            new_count = self._new_sample_count(
+                timestamp=timestamp,
+                fs=fs,
+                frame_length=frame_length,
+            )
+            if new_count <= 0:
+                return
+
+            if ch1.size:
+                self.ch1_buffer.append(
+                    ch1[-min(new_count, ch1.size):].copy()
+                )
+            if ch2.size:
+                self.ch2_buffer.append(
+                    ch2[-min(new_count, ch2.size):].copy()
+                )
+            self.buffer_samples += new_count
+            self._trim(fs)
+
+            now = time.monotonic()
+            if now - self.last_update_s < LIVE_FFT_UPDATE_INTERVAL_S:
+                return
+            self.last_update_s = now
+
+            t0 = time.perf_counter()
             result = {
                 "f1": np.array([], dtype=float),
                 "y1": np.array([], dtype=float),
                 "f2": np.array([], dtype=float),
                 "y2": np.array([], dtype=float),
+                "fft_df_hz": np.nan,
+                "buffer_duration_s": self.buffer_duration_s,
             }
-            if ch1.size > 8:
-                f, amp = compute_fft(ch1, fs, window=self.window)
+
+            ch1_record = self._record(self.ch1_buffer)
+            ch2_record = self._record(self.ch2_buffer)
+            n = max(ch1_record.size, ch2_record.size)
+            if n > 8:
+                result["fft_df_hz"] = fs / n
+
+            if ch1_record.size > 8:
+                f, amp = compute_fft(ch1_record, fs, window=self.window)
                 result["f1"], result["y1"] = self._plot_arrays(f, amp)
-            if ch2.size > 8:
-                f, amp = compute_fft(ch2, fs, window=self.window)
+
+            if ch2_record.size > 8:
+                f, amp = compute_fft(ch2_record, fs, window=self.window)
                 result["f2"], result["y2"] = self._plot_arrays(f, amp)
+
             logger.debug(
-                "live fft time %.3f ms", (time.perf_counter() - t0) * 1000.0
+                "live fft time %.3f ms samples=%s df=%.5g Hz",
+                (time.perf_counter() - t0) * 1000.0,
+                n,
+                result["fft_df_hz"],
             )
             self.result_ready.emit(result)
         except Exception as exc:
             self.error.emit(f"Live spectrum error: {exc}")
             logger.exception("live spectrum worker failed")
 
-    @staticmethod
-    def _limited_channel(values: object) -> np.ndarray:
-        arr = np.asarray(values, dtype=float)
-        if arr.size > MAX_LIVE_FFT_SAMPLES:
-            return arr[-MAX_LIVE_FFT_SAMPLES:]
-        return arr
+    def _reset(self, fs: float) -> None:
+        self.ch1_buffer.clear()
+        self.ch2_buffer.clear()
+        self.buffer_samples = 0
+        self.latest_fs = fs
+        self._last_packet_timestamp = None
+        self._first_packet = True
 
-    def _plot_arrays(self, f: np.ndarray, amp: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
+    def _new_sample_count(
+        self,
+        timestamp: float,
+        fs: float,
+        frame_length: int,
+    ) -> int:
+        if self._first_packet or self._last_packet_timestamp is None:
+            self._first_packet = False
+            self._last_packet_timestamp = timestamp
+            return frame_length
+
+        dt = timestamp - self._last_packet_timestamp
+        self._last_packet_timestamp = timestamp
+        if not np.isfinite(dt) or dt <= 0:
+            return 0
+
+        return min(frame_length, max(1, int(round(dt * fs))))
+
+    def _trim(self, fs: float) -> None:
+        target = min(
+            MAX_LIVE_FFT_SAMPLES,
+            max(16, int(round(self.buffer_duration_s * fs))),
+        )
+
+        while self.buffer_samples > target:
+            excess = self.buffer_samples - target
+
+            first1 = self.ch1_buffer[0] if self.ch1_buffer else None
+            first2 = self.ch2_buffer[0] if self.ch2_buffer else None
+            first_length = max(
+                first1.size if first1 is not None else 0,
+                first2.size if first2 is not None else 0,
+            )
+
+            if first_length <= excess:
+                if self.ch1_buffer:
+                    self.ch1_buffer.popleft()
+                if self.ch2_buffer:
+                    self.ch2_buffer.popleft()
+                self.buffer_samples -= first_length
+                continue
+
+            keep_from = excess
+            if self.ch1_buffer:
+                self.ch1_buffer[0] = self.ch1_buffer[0][keep_from:]
+            if self.ch2_buffer:
+                self.ch2_buffer[0] = self.ch2_buffer[0][keep_from:]
+            self.buffer_samples -= excess
+
+    @staticmethod
+    def _record(chunks: deque[np.ndarray]) -> np.ndarray:
+        if not chunks:
+            return np.array([], dtype=float)
+        return np.concatenate(list(chunks))
+
+    def _plot_arrays(
+        self,
+        f: np.ndarray,
+        amp: np.ndarray,
+    ) -> tuple[np.ndarray, np.ndarray]:
         mask = (f >= self.fmin) & (f <= self.fmax)
         f_plot = f[mask]
         y_plot = 20 * np.log10(amp[mask] + 1e-18)
-        if f_plot.size > 2048:
-            step = int(np.ceil(f_plot.size / 2048))
-            f_plot = f_plot[::step]
-            y_plot = y_plot[::step]
+
+        if f_plot.size > 4096:
+            block = int(np.ceil(f_plot.size / 4096))
+            usable = (f_plot.size // block) * block
+            if usable > 0:
+                f_blocks = f_plot[:usable].reshape(-1, block)
+                y_blocks = y_plot[:usable].reshape(-1, block)
+                indices = np.argmax(y_blocks, axis=1)
+                rows = np.arange(y_blocks.shape[0])
+                f_plot = f_blocks[rows, indices]
+                y_plot = y_blocks[rows, indices]
+
         return f_plot, y_plot
 
 
@@ -659,17 +762,16 @@ class LaserCommandWorker(QObject):
     @pyqtSlot(object, bool, bool)
     def set_laser(self, rp_obj: object, state: bool, close_after: bool = False) -> None:
         try:
-            if not isinstance(rp_obj, RedPitaya) or not rp_obj.is_connected:
-                self.finished.emit(False, state, "No connected Red Pitaya", close_after)
+            if not isinstance(rp_obj, NativeFpgaBackend) or not rp_obj.is_connected:
+                self.finished.emit(False, state, "No connected native Red Pitaya server", close_after)
                 return
-            rp_obj.configure_dio_output(LASER_ENABLE_PIN)
-            rp_obj.set_dio(LASER_ENABLE_PIN, state)
+            rp_obj.set_laser(state, LASER_ENABLE_PIN)
             if close_after:
                 rp_obj.close()
-            logger.info("laser command state=%s close_after=%s", state, close_after)
+            logger.info("native laser command state=%s close_after=%s", state, close_after)
             self.finished.emit(True, state, "OK", close_after)
         except Exception as exc:
-            logger.exception("laser command failed")
+            logger.exception("native laser command failed")
             self.finished.emit(False, state, str(exc), close_after)
 
 
@@ -761,16 +863,12 @@ class DiamondLevMainWindow(QMainWindow):
         self.setWindowTitle("DiamondLev")
         self.resize(1400, 900)
 
-        self.rp: RedPitaya | None = None
+        self.rp: NativeFpgaBackend | None = None
         self.worker: AcquisitionWorker | None = None
         self.thread: QThread | None = None
         self.fast_backend: NativeFpgaBackend | None = None
-        self.native_server_ready = False
         self.startup_worker: RedPitayaStartupWorker | None = None
         self.startup_thread: QThread | None = None
-        self.native_startup_worker: NativeServerStartupWorker | None = None
-        self.native_startup_thread: QThread | None = None
-        self._native_start_requested_acquisition = False
         self.spectrum_worker: SpectrumProcessingWorker | None = None
         self.spectrum_thread: QThread | None = None
         self.live_spectrum_worker: LiveSpectrumWorker | None = None
@@ -810,10 +908,9 @@ class DiamondLevMainWindow(QMainWindow):
         self.spectrum_ch2_chunks: deque[np.ndarray] = deque()
         self.spectrum_avg_amps_ch1: deque[np.ndarray] = deque(maxlen=4)
         self.spectrum_avg_amps_ch2: deque[np.ndarray] = deque(maxlen=4)
-        self.default_redpitaya_host = PROJECT_DEFAULT_REDPITAYA_HOST
-        self.redpitaya_port = 5000
+        self.default_redpitaya_host = "169.254.101.38"
+        self.redpitaya_port = DEFAULT_MONITOR_PORT
         self.scpi_start_command = DEFAULT_SCPI_START_COMMAND
-        self.native_server_start_command = NATIVE_SERVER_START_COMMAND
         self.ssh_username: str | None = None
         self.ssh_password: str | None = None
         self.ssh_key_filename: str | None = None
@@ -823,6 +920,7 @@ class DiamondLevMainWindow(QMainWindow):
 
         self.t0 = time.time()
         self.trend_window_s = 1.0
+        self.laser_monitor_window_s = 10.0
         self.acquisition_update_count = 0
         self.trend_time: deque[float] = deque(maxlen=MAX_TREND_POINTS)
         self.lp11x_mean_values: deque[float] = deque(maxlen=MAX_TREND_POINTS)
@@ -831,14 +929,20 @@ class DiamondLevMainWindow(QMainWindow):
         self.lp11y_rms_values: deque[float] = deque(maxlen=MAX_TREND_POINTS)
         self.monitor_pd_values: deque[float] = deque(maxlen=MAX_TREND_POINTS)
         self.laser_power_values: deque[float] = deque(maxlen=MAX_TREND_POINTS)
+
+        # Dedicated slow-monitor buffers. Keeping AIN0 separate from the fast
+        # detector trend prevents interleaved NaN points and preserves the
+        # actual slow-monitor timestamps.
+        self.ain_monitor_time: deque[float] = deque(maxlen=MAX_TREND_POINTS)
+        self.ain0_monitor_values: deque[float] = deque(maxlen=MAX_TREND_POINTS)
+        self.laser_power_monitor_values: deque[float] = deque(maxlen=MAX_TREND_POINTS)
+
         self.live_wave_time: deque[float] = deque(maxlen=MAX_LIVE_ROLLING_POINTS)
         self.live_wave_in1: deque[float] = deque(maxlen=MAX_LIVE_ROLLING_POINTS)
         self.live_wave_in2: deque[float] = deque(maxlen=MAX_LIVE_ROLLING_POINTS)
 
         self._build_ui()
         self._apply_style()
-        self.start_btn.setEnabled(True)
-        self.stop_btn.setEnabled(False)
         self._sync_view_run_buttons()
         self.update_spectrum_settings()
         self._sync_indicators()
@@ -1110,8 +1214,7 @@ class DiamondLevMainWindow(QMainWindow):
         layout.addLayout(row)
 
         self.connection_state_label = self._value_row(layout, "Status", "Disconnected")
-        self.scpi_state_label = self._value_row(layout, "SCPI", "Unknown")
-        self.native_state_label = self._value_row(layout, "Native FPGA", "Unknown")
+        self.scpi_state_label = self._value_row(layout, "Native server", "Unknown")
         return box
 
     def _build_laser_panel(self) -> QGroupBox:
@@ -1157,9 +1260,8 @@ class DiamondLevMainWindow(QMainWindow):
         self.dec_box.setMinimumWidth(120)
         self.dec_box.currentIndexChanged.connect(self.set_acquisition_decimation)
         self.backend_box = QComboBox()
-        self.backend_box.addItem("SCPI", "scpi")
         self.backend_box.addItem("Native FPGA scope", "native_fpga")
-        self.backend_box.setCurrentIndex(1)
+        self.backend_box.setCurrentIndex(0)
         self.backend_box.setMinimumWidth(120)
         self.slow_poll_box = QDoubleSpinBox()
         self.slow_poll_box.setRange(1.0, 100.0)
@@ -1212,14 +1314,19 @@ class DiamondLevMainWindow(QMainWindow):
         values = QFrame()
         values.setObjectName("valuePanel")
         values_layout = QGridLayout(values)
-        values_layout.setContentsMargins(10, 10, 10, 10)
+        values_layout.setContentsMargins(10, 8, 10, 8)
         values_layout.setHorizontalSpacing(8)
-        values_layout.setVerticalSpacing(8)
+        values_layout.setVerticalSpacing(6)
         values_layout.setColumnStretch(0, 1)
         values_layout.setColumnMinimumWidth(1, 96)
-        self.lp11x_rms_value = self._grid_value_row(values_layout, 0, "In1 RMS", "---")
-        self.lp11y_rms_value = self._grid_value_row(values_layout, 1, "In2 RMS", "---")
-        self.sample_rate_value = self._grid_value_row(values_layout, 2, "Sample rate", "---")
+
+        # Keep these attributes for compatibility with the existing indicator
+        # update code, but do not place the RMS values in the compact panel.
+        self.lp11x_rms_value = QLabel("---")
+        self.lp11y_rms_value = QLabel("---")
+        self.sample_rate_value = self._grid_value_row(
+            values_layout, 0, "Sample rate", "---"
+        )
         layout.addWidget(values, 9, 0, 1, 2)
         return box
 
@@ -1314,6 +1421,23 @@ class DiamondLevMainWindow(QMainWindow):
             self.start_laser_monitor_view,
             self.stop_laser_monitor_view,
         )
+        controls_layout = controls.layout()
+        controls_layout.insertWidget(2, QLabel("Window"))
+        self.laser_monitor_window_box = QComboBox()
+        for label, seconds in (
+            ("1 s", 1.0),
+            ("5 s", 5.0),
+            ("10 s", 10.0),
+            ("30 s", 30.0),
+            ("60 s", 60.0),
+            ("300 s", 300.0),
+        ):
+            self.laser_monitor_window_box.addItem(label, seconds)
+        self.laser_monitor_window_box.setCurrentText("10 s")
+        self.laser_monitor_window_box.currentIndexChanged.connect(
+            self.set_laser_monitor_window
+        )
+        controls_layout.insertWidget(3, self.laser_monitor_window_box)
         layout.addWidget(controls)
 
         self.laser_monitor_plot = pg.PlotWidget()
@@ -1327,7 +1451,20 @@ class DiamondLevMainWindow(QMainWindow):
             pen=pg.mkPen("#d7e36f", width=1.8), name="Laser power (mW)"
         )
         layout.addWidget(
-            self._wrap_panel("Laser Monitor", self.laser_monitor_plot), stretch=1
+            self._wrap_panel("Laser Power", self.laser_monitor_plot), stretch=1
+        )
+
+        self.ain0_raw_plot = pg.PlotWidget()
+        self.ain0_raw_plot.setLabel("bottom", "Time", units="s")
+        self.ain0_raw_plot.setLabel("left", "AIN0", units="mV")
+        self.ain0_raw_plot.addLegend()
+        self.ain0_raw_plot.showGrid(x=True, y=True, alpha=0.25)
+        self.ain0_raw_curve = self.ain0_raw_plot.plot(
+            pen=pg.mkPen("#4fd1c5", width=1.5), name="AIN0 raw (mV)"
+        )
+        layout.addWidget(
+            self._wrap_panel("Raw Monitor Photodiode Voltage", self.ain0_raw_plot),
+            stretch=1,
         )
         self.tabs.addTab(tab, "Laser Monitor")
 
@@ -1355,32 +1492,49 @@ class DiamondLevMainWindow(QMainWindow):
         tab = QWidget()
         layout = QVBoxLayout(tab)
         layout.setContentsMargins(0, 0, 0, 0)
-        layout.setSpacing(14)
-        controls = self._view_controls(
+        layout.setSpacing(10)
+
+        run_controls = self._view_controls(
             "Scope",
             self.start_scope_debug_view,
             self.stop_scope_debug_view,
         )
-        controls_layout = controls.layout()
+        run_layout = run_controls.layout()
+        self.scope_single_btn = QPushButton("Single")
+        self.scope_single_btn.clicked.connect(self.capture_scope_single)
+        run_layout.insertWidget(2, self.scope_single_btn)
+        self.scope_auto_btn = QPushButton("Auto Set")
+        self.scope_auto_btn.clicked.connect(self.scope_auto_set)
+        run_layout.insertWidget(3, self.scope_auto_btn)
+
         self.scope_in1_check = QCheckBox("In1")
         self.scope_in1_check.setChecked(True)
         self.scope_in2_check = QCheckBox("In2")
         self.scope_in2_check.setChecked(True)
-        self.scope_in1_check.stateChanged.connect(lambda _state: self._update_scope_debug_plot())
-        self.scope_in2_check.stateChanged.connect(lambda _state: self._update_scope_debug_plot())
-        controls_layout.addWidget(self.scope_in1_check)
-        controls_layout.addWidget(self.scope_in2_check)
-        self.scope_ac_display_check = QCheckBox("AC display")
-        self.scope_ac_display_check.setChecked(True)
-        self.scope_ac_display_check.stateChanged.connect(lambda _state: self._update_scope_debug_plot())
-        controls_layout.addWidget(self.scope_ac_display_check)
-        layout.addWidget(controls)
+        self.scope_ac_display_check = QCheckBox("AC coupling (display)")
+        self.scope_ac_display_check.setChecked(False)
+        for widget in (
+            self.scope_in1_check,
+            self.scope_in2_check,
+            self.scope_ac_display_check,
+        ):
+            widget.stateChanged.connect(
+                lambda _state: self._update_scope_debug_plot()
+            )
+            run_layout.addWidget(widget)
+        layout.addWidget(run_controls)
 
-        pyrpl_controls = QFrame()
-        pyrpl_controls.setObjectName("plotPanel")
-        pyrpl_layout = QHBoxLayout(pyrpl_controls)
-        pyrpl_layout.setContentsMargins(14, 10, 14, 10)
-        pyrpl_layout.addWidget(QLabel("Trigger"))
+        trigger_panel = QFrame()
+        trigger_panel.setObjectName("plotPanel")
+        trigger_layout = QGridLayout(trigger_panel)
+        trigger_layout.setContentsMargins(12, 8, 12, 8)
+        trigger_layout.setHorizontalSpacing(10)
+        trigger_layout.setVerticalSpacing(6)
+
+        self.scope_trigger_mode_box = QComboBox()
+        self.scope_trigger_mode_box.addItems(["Auto", "Normal", "Single"])
+        self.scope_trigger_mode_box.setCurrentText("Auto")
+
         self.scope_trigger_box = QComboBox()
         for label, value in (
             ("Immediate", "immediately"),
@@ -1393,58 +1547,163 @@ class DiamondLevMainWindow(QMainWindow):
         self.scope_trigger_box.currentIndexChanged.connect(
             lambda _index: self.update_pyrpl_scope_settings()
         )
-        pyrpl_layout.addWidget(self.scope_trigger_box)
-        pyrpl_layout.addWidget(QLabel("Level"))
+
         self.scope_trigger_level_box = QDoubleSpinBox()
         self.scope_trigger_level_box.setRange(-1000.0, 1000.0)
         self.scope_trigger_level_box.setValue(0.0)
+        self.scope_trigger_level_box.setDecimals(2)
         self.scope_trigger_level_box.setSuffix(" mV")
-        self.scope_trigger_level_box.setButtonSymbols(QAbstractSpinBox.ButtonSymbols.NoButtons)
+        self.scope_trigger_level_box.setButtonSymbols(
+            QAbstractSpinBox.ButtonSymbols.NoButtons
+        )
         self.scope_trigger_level_box.valueChanged.connect(
             lambda _value: self.update_pyrpl_scope_settings()
         )
-        pyrpl_layout.addWidget(self.scope_trigger_level_box)
+
         self.scope_average_check = QCheckBox("Average decimated samples")
         self.scope_average_check.stateChanged.connect(
             lambda _state: self.update_pyrpl_scope_settings()
         )
-        pyrpl_layout.addWidget(self.scope_average_check)
-        pyrpl_layout.addWidget(QLabel("Timebase uses acquisition decimation"))
-        pyrpl_layout.addStretch()
-        layout.addWidget(pyrpl_controls)
+
+        trigger_layout.addWidget(QLabel("Mode"), 0, 0)
+        trigger_layout.addWidget(self.scope_trigger_mode_box, 0, 1)
+        trigger_layout.addWidget(QLabel("Source / edge"), 0, 2)
+        trigger_layout.addWidget(self.scope_trigger_box, 0, 3)
+        trigger_layout.addWidget(QLabel("Level"), 0, 4)
+        trigger_layout.addWidget(self.scope_trigger_level_box, 0, 5)
+        trigger_layout.addWidget(self.scope_average_check, 0, 6)
+        trigger_layout.setColumnStretch(7, 1)
+        layout.addWidget(trigger_panel)
+
+        scale_panel = QFrame()
+        scale_panel.setObjectName("plotPanel")
+        scale_layout = QGridLayout(scale_panel)
+        scale_layout.setContentsMargins(12, 8, 12, 8)
+        scale_layout.setHorizontalSpacing(10)
+        scale_layout.setVerticalSpacing(6)
+
+        self.scope_time_div_box = QComboBox()
+        for label, seconds in (
+            ("50 us/div", 50e-6),
+            ("100 us/div", 100e-6),
+            ("200 us/div", 200e-6),
+            ("500 us/div", 500e-6),
+            ("1 ms/div", 1e-3),
+            ("2 ms/div", 2e-3),
+            ("5 ms/div", 5e-3),
+            ("10 ms/div", 10e-3),
+            ("20 ms/div", 20e-3),
+            ("50 ms/div", 50e-3),
+            ("100 ms/div", 100e-3),
+        ):
+            self.scope_time_div_box.addItem(label, seconds)
+        self.scope_time_div_box.setCurrentText("100 us/div")
+        self.scope_time_div_box.currentIndexChanged.connect(
+            lambda _index: self._update_scope_debug_plot()
+        )
+
+        self.scope_horizontal_position_box = QDoubleSpinBox()
+        self.scope_horizontal_position_box.setRange(-1000.0, 1000.0)
+        self.scope_horizontal_position_box.setDecimals(3)
+        self.scope_horizontal_position_box.setSuffix(" ms")
+        self.scope_horizontal_position_box.setButtonSymbols(
+            QAbstractSpinBox.ButtonSymbols.NoButtons
+        )
+        self.scope_horizontal_position_box.valueChanged.connect(
+            lambda _value: self._update_scope_debug_plot()
+        )
+
+        self.scope_ch1_div_box = QComboBox()
+        self.scope_ch2_div_box = QComboBox()
+        for box in (self.scope_ch1_div_box, self.scope_ch2_div_box):
+            for label, mv in (
+                ("10 mV/div", 10.0),
+                ("20 mV/div", 20.0),
+                ("50 mV/div", 50.0),
+                ("100 mV/div", 100.0),
+                ("200 mV/div", 200.0),
+                ("500 mV/div", 500.0),
+                ("1 V/div", 1000.0),
+            ):
+                box.addItem(label, mv)
+            box.setCurrentText("200 mV/div")
+            box.currentIndexChanged.connect(
+                lambda _index: self._update_scope_debug_plot()
+            )
+
+        self.scope_ch1_offset_box = QDoubleSpinBox()
+        self.scope_ch2_offset_box = QDoubleSpinBox()
+        for box in (self.scope_ch1_offset_box, self.scope_ch2_offset_box):
+            box.setRange(-5000.0, 5000.0)
+            box.setDecimals(2)
+            box.setSuffix(" mV")
+            box.setButtonSymbols(QAbstractSpinBox.ButtonSymbols.NoButtons)
+            box.valueChanged.connect(
+                lambda _value: self._update_scope_debug_plot()
+            )
+
+        scale_layout.addWidget(QLabel("Time"), 0, 0)
+        scale_layout.addWidget(self.scope_time_div_box, 0, 1)
+        scale_layout.addWidget(QLabel("Horizontal position"), 0, 2)
+        scale_layout.addWidget(self.scope_horizontal_position_box, 0, 3)
+        scale_layout.addWidget(QLabel("In1 scale"), 1, 0)
+        scale_layout.addWidget(self.scope_ch1_div_box, 1, 1)
+        scale_layout.addWidget(QLabel("In1 offset"), 1, 2)
+        scale_layout.addWidget(self.scope_ch1_offset_box, 1, 3)
+        scale_layout.addWidget(QLabel("In2 scale"), 1, 4)
+        scale_layout.addWidget(self.scope_ch2_div_box, 1, 5)
+        scale_layout.addWidget(QLabel("In2 offset"), 1, 6)
+        scale_layout.addWidget(self.scope_ch2_offset_box, 1, 7)
+        scale_layout.setColumnStretch(8, 1)
+        layout.addWidget(scale_panel)
+
         self.scope_plot = pg.PlotWidget()
-        self.scope_plot.setLabel("bottom", "Sample")
+        self.scope_plot.setLabel("bottom", "Time", units="s")
         self.scope_plot.setLabel("left", "Detector signal", units="mV")
         self.scope_plot.addLegend()
-        self.scope_plot.showGrid(x=True, y=True, alpha=0.25)
-        self.scope_plot.setXRange(0, 1, padding=0)
-        self.scope_plot.setYRange(-1, 1, padding=0)
+        self.scope_plot.showGrid(x=True, y=True, alpha=0.30)
+        self.scope_plot.getPlotItem().setMenuEnabled(True)
+        self.scope_plot.setMouseEnabled(x=True, y=True)
+
         self.ch1_curve = self.scope_plot.plot(
             pen=pg.mkPen("#2388ff", width=1.4), name="In1"
         )
         self.ch2_curve = self.scope_plot.plot(
             pen=pg.mkPen("#ff8a16", width=1.4), name="In2"
         )
-        layout.addWidget(self._wrap_panel("Fast Scope Raw Waveforms", self.scope_plot), stretch=3)
-        self.scope_raw_status_label = QLabel("Raw waveform: waiting for acquisition frame")
+        self.scope_trigger_line = pg.InfiniteLine(
+            angle=0,
+            movable=False,
+            pen=pg.mkPen("#d6d85a", width=1, style=pg.QtCore.Qt.PenStyle.DashLine),
+        )
+        self.scope_plot.addItem(self.scope_trigger_line)
+
+        layout.addWidget(
+            self._wrap_panel("Digital Oscilloscope", self.scope_plot),
+            stretch=1,
+        )
+
+        self.scope_measurements_label = QLabel(
+            "In1: --- | In2: --- | Trigger: Auto / Immediate"
+        )
+        self.scope_measurements_label.setObjectName("mutedLabel")
+        layout.addWidget(self.scope_measurements_label)
+
+        self.scope_raw_status_label = QLabel(
+            "Waiting for an acquisition frame"
+        )
         self.scope_raw_status_label.setObjectName("mutedLabel")
         layout.addWidget(self.scope_raw_status_label)
 
+        # Compatibility placeholders: the old lower RMS scope panel was
+        # intentionally removed, but existing update code may reference these.
         self.scope_trend_plot = pg.PlotWidget()
-        self.scope_trend_plot.setLabel("bottom", "Time", units="s")
-        self.scope_trend_plot.setLabel("left", "Detector RMS", units="mV")
-        self.scope_trend_plot.addLegend()
-        self.scope_trend_plot.showGrid(x=True, y=True, alpha=0.25)
-        self.scope_trend_plot.setXRange(0, self.trend_window_s, padding=0)
-        self.scope_trend_plot.setYRange(-1, 1, padding=0)
-        self.scope_in1_trend_curve = self.scope_trend_plot.plot(
-            pen=pg.mkPen("#2388ff", width=1.6), name="In1 RMS (mV)"
-        )
-        self.scope_in2_trend_curve = self.scope_trend_plot.plot(
-            pen=pg.mkPen("#ff8a16", width=1.6), name="In2 RMS (mV)"
-        )
-        self.scope_trend_panel = self._wrap_panel("Detector RMS Trends", self.scope_trend_plot)
-        layout.addWidget(self.scope_trend_panel, stretch=1)
+        self.scope_trend_plot.hide()
+        self.scope_in1_trend_curve = self.scope_trend_plot.plot()
+        self.scope_in2_trend_curve = self.scope_trend_plot.plot()
+        self.scope_trend_panel = QFrame()
+        self.scope_trend_panel.hide()
+
         self.tabs.addTab(tab, "Scope")
 
     def _view_controls(
@@ -1501,26 +1760,88 @@ class DiamondLevMainWindow(QMainWindow):
     def _build_spectrum_tab(self) -> None:
         tab = QWidget()
         layout = QVBoxLayout(tab)
+        layout.setSpacing(10)
         layout.addWidget(self._build_spectrum_controls())
+
+        display_controls = QFrame()
+        display_controls.setObjectName("plotPanel")
+        display_layout = QHBoxLayout(display_controls)
+        display_layout.setContentsMargins(12, 7, 12, 7)
+
         self.log_fft_check = QCheckBox("Log amplitude")
         self.log_fft_check.setChecked(True)
         self.log_fft_check.stateChanged.connect(self.update_spectrum_settings)
-        layout.addWidget(self.log_fft_check)
+        display_layout.addWidget(self.log_fft_check)
+
+        self.fft_show_markers_check = QCheckBox("Peak markers")
+        self.fft_show_markers_check.setChecked(True)
+        display_layout.addWidget(self.fft_show_markers_check)
+
+        self.fft_log_frequency_check = QCheckBox("Log frequency axis")
+        self.fft_log_frequency_check.stateChanged.connect(
+            lambda state: self.fft_plot.setLogMode(x=bool(state), y=False)
+        )
+        display_layout.addWidget(self.fft_log_frequency_check)
+        display_layout.addStretch()
+        layout.addWidget(display_controls)
 
         self.fft_plot = pg.PlotWidget()
         self.fft_plot.setLabel("bottom", "Frequency", units="Hz")
-        self.fft_plot.setLabel("left", "Amplitude", units="dB")
+        self.fft_plot.setLabel("left", "Amplitude spectral magnitude", units="dB")
         self.fft_plot.addLegend()
-        self.fft_plot.showGrid(x=True, y=True, alpha=0.25)
+        self.fft_plot.showGrid(x=True, y=True, alpha=0.30)
         self.fft_plot.setXRange(1, 200, padding=0)
-        self.fft_plot.setYRange(-140, -40, padding=0)
+        self.fft_plot.setYRange(-140, -20, padding=0)
+        self.fft_plot.getPlotItem().setMenuEnabled(True)
+        self.fft_plot.setMouseEnabled(x=True, y=True)
+
         self.fft1_curve = self.fft_plot.plot(
-            pen=pg.mkPen("#2388ff", width=1.8), name="In1"
+            pen=pg.mkPen("#2388ff", width=2.0),
+            name="In1",
+            fillLevel=-160,
+            brush=pg.mkBrush(35, 136, 255, 35),
         )
         self.fft2_curve = self.fft_plot.plot(
-            pen=pg.mkPen("#ff8a16", width=1.8), name="In2"
+            pen=pg.mkPen("#ff8a16", width=2.0),
+            name="In2",
+            fillLevel=-160,
+            brush=pg.mkBrush(255, 138, 22, 25),
         )
-        layout.addWidget(self._wrap_panel("Spectrum (FFT)", self.fft_plot), stretch=1)
+        self.fft1_peak_marker = pg.ScatterPlotItem(
+            size=10,
+            brush=pg.mkBrush("#2388ff"),
+            pen=pg.mkPen("w"),
+        )
+        self.fft2_peak_marker = pg.ScatterPlotItem(
+            size=10,
+            brush=pg.mkBrush("#ff8a16"),
+            pen=pg.mkPen("w"),
+        )
+        self.fft_plot.addItem(self.fft1_peak_marker)
+        self.fft_plot.addItem(self.fft2_peak_marker)
+
+        layout.addWidget(
+            self._wrap_panel("Spectrum Analyzer", self.fft_plot),
+            stretch=1,
+        )
+
+        stats = QFrame()
+        stats.setObjectName("valuePanel")
+        stats_layout = QGridLayout(stats)
+        stats_layout.setContentsMargins(12, 8, 12, 8)
+        self.fft_in1_peak_value = self._grid_value_row(
+            stats_layout, 0, "In1 peak", "---"
+        )
+        self.fft_in2_peak_value = self._grid_value_row(
+            stats_layout, 1, "In2 peak", "---"
+        )
+        self.fft_resolution_value = self._grid_value_row(
+            stats_layout, 2, "Frequency resolution", "---"
+        )
+        self.fft_record_value = self._grid_value_row(
+            stats_layout, 3, "Record", "---"
+        )
+        layout.addWidget(stats)
 
         self.peak_label = QLabel("Peaks: ---")
         self.peak_label.setObjectName("mutedLabel")
@@ -1789,13 +2110,13 @@ class DiamondLevMainWindow(QMainWindow):
         tab = QWidget()
         layout = QVBoxLayout(tab)
         layout.addWidget(self._settings_group("Red Pitaya", [
-            "Default Red Pitaya endpoint: 169.254.101.38",
+            "Default SCPI endpoint: 169.254.73.4:5000",
             "Connect performs a port-5000 health check before opening the SCPI client.",
             "Acquisition uses ACQ:RST, ACQ:DEC, ACQ:START, and ACQ:TRIG NOW.",
         ]))
         layout.addWidget(self._settings_group("Native FPGA Modules", [
             "Native DiamondLev board-server protocol is used for fast scope; ASG, IQ, and PID are planned in diamondlev.fpga.",
-            "GUI starts diamondlev_server over SSH when TCP port 2222 is not ready.",
+            "Board server source lives in redpitaya_server/ and listens on TCP port 2222.",
             "Laser modulation is routed to OUT1 with a +/-1 V software limit.",
             "Lock-In input defaults to In1/In2 detector channels and can sync frequency from modulation.",
         ]))
@@ -1948,23 +2269,10 @@ class DiamondLevMainWindow(QMainWindow):
 
     def connect_rp(self) -> None:
         host = self.ip_box.text().strip()
-        if not host:
-            QMessageBox.warning(self, "Missing Red Pitaya IP", "Enter the Red Pitaya IP address.")
-            return
-
-        # Native FPGA does not require the Red Pitaya SCPI server. The web UI being
-        # reachable proves the board IP is correct, but SCPI/native/SSH are separate
-        # services. When Native FPGA is selected, Connect should bring up the
-        # DiamondLev native server instead of blocking on SCPI.
-        if str(self.backend_box.currentData()) == "native_fpga":
-            self.connect_btn.setEnabled(False)
-            self._ensure_native_server_async(start_acquisition_after_ready=False)
-            return
-
         if self.startup_thread is not None:
             return
         self.connect_btn.setEnabled(False)
-        self.status_bar.setText("Checking Red Pitaya SCPI...")
+        self.status_bar.setText("Checking native Red Pitaya server...")
         self._sync_indicators(scpi_state="Checking")
 
         self.startup_worker = RedPitayaStartupWorker(
@@ -1973,7 +2281,7 @@ class DiamondLevMainWindow(QMainWindow):
             password=self.ssh_password,
             key_filename=self.ssh_key_filename,
             command=self.scpi_start_command,
-            scpi_port=self.redpitaya_port,
+            scpi_port=DEFAULT_MONITOR_PORT,
             timeout_s=self.ssh_timeout_s,
         )
         self.startup_thread = QThread(self)
@@ -1989,119 +2297,32 @@ class DiamondLevMainWindow(QMainWindow):
 
     def _handle_startup_status(self, message: str) -> None:
         self.status_bar.setText(f"{message} | Laser {'ON' if self.laser_on else 'OFF'}")
-        if message == "SCPI connected":
-            self._sync_indicators(scpi_state="Running")
-        elif message == "SCPI not running":
-            self._sync_indicators(scpi_state="Not running")
-        elif message == "Red Pitaya reachable, SCPI not running":
-            self._sync_indicators(scpi_state="Starting")
-        elif message == "SSH unavailable":
-            self._sync_indicators(scpi_state="SSH unavailable")
-        elif message == "SCPI running":
-            self._sync_indicators(scpi_state="Running")
+        if "ready" in message.lower() or "connected" in message.lower():
+            self._sync_indicators(scpi_state="Ready")
+        elif "checking" in message.lower():
+            self._sync_indicators(scpi_state="Checking")
+        else:
+            self._sync_indicators(scpi_state=message)
 
     def _finish_redpitaya_startup(self, ok: bool, message: str, rp_obj: object) -> None:
         self.connect_btn.setEnabled(True)
         if not ok:
             self.status_bar.setText(f"{message} | Laser OFF")
             self.system_label.setText("Connection fault\nv0.1")
-            self._sync_indicators(scpi_state="Not running")
+            self._sync_indicators(scpi_state="Offline")
             return
 
-        self.rp = rp_obj if isinstance(rp_obj, RedPitaya) else None
+        self.rp = rp_obj if isinstance(rp_obj, NativeFpgaBackend) else None
         self.laser_on = False
         self.status_bar.setText(f"{message} | Laser OFF")
         self.system_label.setText("System OK\nv0.1")
-        self._sync_indicators(scpi_state="Running")
+        self._sync_indicators(scpi_state="Ready")
         self.update_laser_button_state()
         self.start_slow_monitor()
 
     def _clear_startup_thread(self) -> None:
         self.startup_worker = None
         self.startup_thread = None
-
-    def _native_ssh_username(self) -> str:
-        """Return the SSH username used only for the native Red Pitaya server."""
-        configured = (self.ssh_username or "").strip()
-        if configured == NATIVE_SSH_DEFAULT_USERNAME:
-            return configured
-        return NATIVE_SSH_DEFAULT_USERNAME
-
-    def _native_ssh_password(self) -> str | None:
-        """Return the SSH password used only for the native Red Pitaya server."""
-        configured = (self.ssh_username or "").strip()
-        if configured == NATIVE_SSH_DEFAULT_USERNAME:
-            return self.ssh_password or NATIVE_SSH_DEFAULT_PASSWORD
-        return NATIVE_SSH_DEFAULT_PASSWORD
-
-    def _ensure_native_server_async(self, start_acquisition_after_ready: bool) -> None:
-        if self.native_startup_thread is not None:
-            self.status_bar.setText("Native FPGA startup already in progress")
-            return
-
-        host = self.ip_box.text().strip()
-        self._native_start_requested_acquisition = start_acquisition_after_ready
-        self.start_btn.setEnabled(False)
-        self.connect_btn.setEnabled(False)
-        self.native_server_ready = False
-        self._sync_indicators(native_state="Checking")
-        # Red Pitaya native board access is normally root over SSH.  Do not reuse a
-        # workstation username from the SCPI/startup config here; that is what caused
-        # errors like "mj@169.254.101.38: Permission denied".
-        native_username = self._native_ssh_username()
-        native_password = self._native_ssh_password()
-        native_key_filename = self.ssh_key_filename if native_username == self.ssh_username else None
-
-        self.native_startup_worker = NativeServerStartupWorker(
-            host,
-            username=native_username,
-            password=native_password,
-            key_filename=native_key_filename,
-            command=self.native_server_start_command,
-            port=DEFAULT_MONITOR_PORT,
-            timeout_s=self.ssh_timeout_s,
-        )
-        self.native_startup_thread = QThread(self)
-        self.native_startup_worker.moveToThread(self.native_startup_thread)
-        self.native_startup_thread.started.connect(self.native_startup_worker.run)
-        self.native_startup_worker.status.connect(self._handle_native_startup_status)
-        self.native_startup_worker.finished.connect(self._finish_native_startup)
-        self.native_startup_worker.finished.connect(self.native_startup_thread.quit)
-        self.native_startup_worker.finished.connect(self.native_startup_worker.deleteLater)
-        self.native_startup_thread.finished.connect(self.native_startup_thread.deleteLater)
-        self.native_startup_thread.finished.connect(self._clear_native_startup_thread)
-        self.native_startup_thread.start()
-
-    def _handle_native_startup_status(self, message: str) -> None:
-        self.status_bar.setText(f"{message} | Laser {'ON' if self.laser_on else 'OFF'}")
-        if "Starting" in message or "Waiting" in message:
-            self._sync_indicators(native_state="Starting")
-        elif "Checking" in message:
-            self._sync_indicators(native_state="Checking")
-
-    def _finish_native_startup(self, ok: bool, message: str) -> None:
-        self.start_btn.setEnabled(True)
-        self.connect_btn.setEnabled(True)
-        if not ok:
-            self.native_server_ready = False
-            self.status_bar.setText(message)
-            self.system_label.setText("Native fault\nv0.1")
-            self._sync_indicators(native_state="Error")
-            self._native_start_requested_acquisition = False
-            return
-
-        self.native_server_ready = True
-        self.status_bar.setText(message)
-        self.system_label.setText("Native ready\nv0.1")
-        self._sync_indicators(scpi_state="Not used" if self.rp is None else None, native_state="Ready")
-        should_start = self._native_start_requested_acquisition
-        self._native_start_requested_acquisition = False
-        if should_start:
-            self._start_acquisition_core(native_ready_message=message)
-
-    def _clear_native_startup_thread(self) -> None:
-        self.native_startup_worker = None
-        self.native_startup_thread = None
 
     def _load_redpitaya_startup_config(self) -> None:
         config_path = Path.cwd() / "config" / "default.yaml"
@@ -2121,9 +2342,6 @@ class DiamondLevMainWindow(QMainWindow):
         self.scpi_start_command = str(
             redpitaya.get("scpi_start_command", self.scpi_start_command)
         )
-        self.native_server_start_command = str(
-            redpitaya.get("native_server_start_command", self.native_server_start_command)
-        )
         self.ssh_username = ssh.get("username") or None
         self.ssh_password = ssh.get("password") or None
         self.ssh_key_filename = ssh.get("key_filename") or None
@@ -2132,10 +2350,6 @@ class DiamondLevMainWindow(QMainWindow):
     def disconnect_rp(self) -> None:
         self.stop_acquisition()
         self.stop_slow_monitor()
-        self._native_start_requested_acquisition = False
-        self.native_server_ready = False
-        if self.native_startup_thread is not None:
-            self.native_startup_thread.quit()
         if self.rp:
             self.status_bar.setText("Disconnecting | Laser OFF")
             self.laser_on = False
@@ -2148,68 +2362,16 @@ class DiamondLevMainWindow(QMainWindow):
             self.update_laser_button_state()
 
     def start_acquisition(self) -> None:
-        if self.thread is not None:
-            self.status_bar.setText("Live acquisition already running")
-            return
-
-        backend_name = str(self.backend_box.currentData())
-        if backend_name == "native_fpga":
-            self._ensure_native_server_async(start_acquisition_after_ready=True)
-            return
-
         if self.rp is None or not self.rp.is_connected:
-            QMessageBox.warning(self, "No Red Pitaya SCPI", "Connect to Red Pitaya SCPI first, or select Native FPGA backend.")
+            QMessageBox.warning(self, "No Native Server", "Connect to the DiamondLev native server first.")
             return
-
-        self._start_acquisition_core()
-
-    def _start_acquisition_core(self, native_ready_message: str = "") -> None:
         if self.thread is not None:
             self.status_bar.setText("Live acquisition already running")
             return
 
-        backend_name = str(self.backend_box.currentData())
-        if backend_name != "native_fpga" and (self.rp is None or not self.rp.is_connected):
-            QMessageBox.warning(self, "No Red Pitaya SCPI", "Connect to Red Pitaya SCPI first, or select Native FPGA backend.")
-            return
-
+        backend_name = "native_fpga"
         acquisition_backend: object = self.rp
-        backend_status = native_ready_message
         self.fast_backend = None
-
-        if backend_name == "native_fpga":
-            host = self.ip_box.text().strip()
-            try:
-                self.fast_backend = NativeFpgaBackend(host=host)
-                self.fast_backend.connect()
-                acquisition_backend = self.fast_backend
-                if self.fast_backend.startup_message:
-                    backend_status = self.fast_backend.startup_message
-                self._sync_indicators(native_state="Streaming")
-                if backend_status:
-                    logger.info("native fpga startup status: %s", backend_status)
-            except NativeFpgaError as exc:
-                self.fast_backend = None
-                logger.warning("native FPGA connection failed after startup: %s", exc)
-                self._sync_indicators(native_state="Error")
-                QMessageBox.warning(
-                    self,
-                    "Native FPGA unavailable",
-                    f"Native FPGA server was started, but the GUI could not connect: {exc}",
-                )
-                self.status_bar.setText(f"Native FPGA connection failed: {exc}")
-                return
-            except Exception as exc:
-                self.fast_backend = None
-                logger.exception("native FPGA unexpected failure after startup")
-                self._sync_indicators(native_state="Error")
-                QMessageBox.warning(
-                    self,
-                    "Native FPGA error",
-                    f"Native FPGA acquisition could not start: {exc}",
-                )
-                self.status_bar.setText(f"Native FPGA failed: {exc}")
-                return
 
         settings = AcquisitionSettings(
             decimation=int(self.dec_box.currentData()),
@@ -2221,45 +2383,23 @@ class DiamondLevMainWindow(QMainWindow):
             scope_trigger_level_v=float(self.scope_trigger_level_box.value()) / 1000.0,
             scope_average=self.scope_average_check.isChecked(),
         )
-        if not settings.read_ch1 and not settings.read_ch2:
-            QMessageBox.warning(self, "No channels selected", "Select In1, In2, or both.")
-            if self.fast_backend is not None:
-                self.fast_backend.close()
-                self.fast_backend = None
-            self._sync_indicators(native_state="Ready" if backend_name == "native_fpga" else None)
-            return
-
         self.worker = AcquisitionWorker(acquisition_backend, settings)
         self.thread = QThread(self)
         self.worker.moveToThread(self.thread)
-
         self.thread.started.connect(self.worker.run)
+        self.worker.data_ready.connect(self.handle_data)
+        self.worker.status.connect(self._handle_acquisition_status)
         self.acquisition_interval_requested.connect(self.worker.set_update_interval_ms)
         self.acquisition_decimation_requested.connect(self.worker.set_decimation)
         self.acquisition_scope_settings_requested.connect(self.worker.set_scope_settings)
-        self.worker.data_ready.connect(self.handle_data)
-        self.worker.status.connect(self._handle_acquisition_status)
         self.worker.finished.connect(self.thread.quit)
         self.worker.finished.connect(self.worker.deleteLater)
         self.thread.finished.connect(self.thread.deleteLater)
         self.thread.finished.connect(self._clear_acquisition_thread)
-
-        self.start_btn.setEnabled(False)
-        self.stop_btn.setEnabled(True)
         self.thread.start()
-        self.last_frame_time = time.monotonic()
-        status = f"Live acquisition running ({backend_name}) | Laser {'ON' if self.laser_on else 'OFF'}"
-        if backend_status:
-            status = f"{status} | {backend_status}"
-        self.status_bar.setText(status)
-        logger.info(
-            "acquisition start backend=%s interval_ms=%s decimation=%s ch1=%s ch2=%s",
-            backend_name,
-            self.acquisition_interval_ms,
-            settings.decimation,
-            settings.read_ch1,
-            settings.read_ch2,
-        )
+        self.last_frame_time = time.time()
+        self.status_bar.setText("Native acquisition running")
+        logger.info("native acquisition started settings=%s", settings)
 
     def stop_acquisition(self) -> None:
         if self.worker:
@@ -2270,16 +2410,9 @@ class DiamondLevMainWindow(QMainWindow):
             self.thread.quit()
 
     def _clear_acquisition_thread(self) -> None:
-        used_native = self.fast_backend is not None
         self.worker = None
         self.thread = None
-        if self.fast_backend is not None:
-            self.fast_backend.close()
-            self.fast_backend = None
-        self.start_btn.setEnabled(True)
-        self.stop_btn.setEnabled(False)
-        if used_native:
-            self._sync_indicators(native_state="Ready")
+        self.fast_backend = None
         logger.info("acquisition stopped")
 
     def _select_backend(self, backend_name: str) -> None:
@@ -2299,7 +2432,7 @@ class DiamondLevMainWindow(QMainWindow):
             return
         self.slow_monitor_worker = SlowMonitorWorker(
             host=self.ip_box.text().strip(),
-            port=self.redpitaya_port,
+            port=DEFAULT_MONITOR_PORT,
             poll_hz=self.slow_monitor_poll_hz,
             timeout_s=1.0,
         )
@@ -2339,20 +2472,70 @@ class DiamondLevMainWindow(QMainWindow):
         self.latest_ain1 = float(packet.get("ain1", np.nan))
         now = time.time() - self.t0
         laser_power_mw = self._laser_power_mw(self.latest_ain)
-        self.trend_time.append(now)
-        self.lp11x_mean_values.append(np.nan)
-        self.lp11x_rms_values.append(np.nan)
-        self.lp11y_mean_values.append(np.nan)
-        self.lp11y_rms_values.append(np.nan)
-        self.monitor_pd_values.append(self.latest_ain)
-        self.laser_power_values.append(laser_power_mw)
-        self._trim_trends()
+
+        self.ain_monitor_time.append(now)
+        self.ain0_monitor_values.append(self.latest_ain)
+        self.laser_power_monitor_values.append(laser_power_mw)
+        self._trim_ain_monitor()
+
+        if self.logging:
+            self.log_row_requested.emit(
+                [
+                    "monitor",
+                    float(packet.get("timestamp", time.time())),
+                    np.nan,
+                    np.nan,
+                    np.nan,
+                    np.nan,
+                    self.latest_ain,
+                    laser_power_mw,
+                    np.nan,
+                    "ON" if self.laser_on else "OFF",
+                    int(packet.get("sample_index", 0)),
+                    float(packet.get("request_duration_s", np.nan)),
+                ]
+            )
+
         self._sync_indicators()
         active_tab = self._active_tab_name()
         if active_tab == "Live" and self.live_view_running and self.ain_check.isChecked():
             self._update_trend_plots()
         elif active_tab == "Laser Monitor" and self.laser_monitor_running:
             self._update_laser_monitor_plot()
+
+    def _trim_ain_monitor(self) -> None:
+        if not self.ain_monitor_time:
+            return
+        retention_s = max(self.trend_window_s, self.laser_monitor_window_s)
+        cutoff = self.ain_monitor_time[-1] - retention_s
+        while self.ain_monitor_time and self.ain_monitor_time[0] < cutoff:
+            self.ain_monitor_time.popleft()
+            self.ain0_monitor_values.popleft()
+            self.laser_power_monitor_values.popleft()
+
+    def _ain_monitor_arrays(
+        self, window_s: float | None = None
+    ) -> dict[str, np.ndarray]:
+        if not self.ain_monitor_time:
+            empty = np.array([], dtype=float)
+            return {"t": empty, "ain0": empty, "laser_power": empty}
+
+        display_window_s = (
+            self.trend_window_s if window_s is None else max(0.1, float(window_s))
+        )
+        t_abs = np.asarray(self.ain_monitor_time, dtype=float)
+        cutoff = t_abs[-1] - display_window_s
+        mask = t_abs >= cutoff
+        t_selected = t_abs[mask]
+        window_start = max(t_abs[-1] - display_window_s, t_selected[0])
+
+        return {
+            "t": t_selected - window_start,
+            "ain0": np.asarray(self.ain0_monitor_values, dtype=float)[mask] * 1000.0,
+            "laser_power": np.asarray(
+                self.laser_power_monitor_values, dtype=float
+            )[mask],
+        }
 
     def _handle_slow_monitor_status(self, message: str) -> None:
         logger.info("slow monitor status: %s", message)
@@ -2398,13 +2581,29 @@ class DiamondLevMainWindow(QMainWindow):
     def laser_disable(self) -> None:
         if self.rp is None or not self.rp.is_connected:
             self.laser_on = False
+            self.laser_modulation_on = False
             self._sync_indicators()
             self.update_laser_button_state()
             return
+
+        # Safety order: stop OUT1 modulation first, then disable the laser
+        # enable line. STOP_ASG is idempotent, so send it even if the GUI's
+        # cached modulation state is stale.
+        self.asg_status_label.setText("Stopping OUT1 modulation for Laser OFF...")
+        self.pyrpl_command_requested.emit(
+            {
+                "kind": "asg_stop",
+                "host": self.ip_box.text().strip(),
+                "module": self.asg_module_box.currentText(),
+            }
+        )
+
         self.laser_on = False
         self._sync_indicators()
         self.update_laser_button_state()
-        self.status_bar.setText(f"Laser OFF requested via {LASER_ENABLE_PIN}")
+        self.status_bar.setText(
+            f"Stopping modulation and disabling laser via {LASER_ENABLE_PIN}"
+        )
         self.laser_command_requested.emit(self.rp, False, False)
 
     def _handle_laser_command_finished(
@@ -2672,86 +2871,224 @@ class DiamondLevMainWindow(QMainWindow):
     def _update_trend_plots(self) -> None:
         if self.live_mode_box.currentData() == "waveform":
             wave = self._live_wave_arrays()
-            trend = self._trend_arrays()
+            monitor = self._ain_monitor_arrays()
             t = wave["t"]
             show_x = self.ch1_check.isChecked()
             show_y = self.ch2_check.isChecked()
             show_pd = self.ain_check.isChecked()
             self.lp11x_rms_curve.setData(t, wave["in1"]) if show_x else self.lp11x_rms_curve.setData([])
             self.lp11y_rms_curve.setData(t, wave["in2"]) if show_y else self.lp11y_rms_curve.setData([])
-            self.monitor_pd_curve.setData(trend["t"], trend["monitor_pd"]) if show_pd else self.monitor_pd_curve.setData([])
+            self.monitor_pd_curve.setData(monitor["t"], monitor["ain0"]) if show_pd else self.monitor_pd_curve.setData([])
             values = self._finite_plot_values(
                 wave["in1"] if show_x else np.array([], dtype=float),
                 wave["in2"] if show_y else np.array([], dtype=float),
-                trend["monitor_pd"] if show_pd else np.array([], dtype=float),
+                monitor["ain0"] if show_pd else np.array([], dtype=float),
             )
             self._scale_plot(self.trend_plot, t, values, minimum_span=0.05, floor_zero=False)
             return
 
         data = self._trend_arrays()
+        monitor = self._ain_monitor_arrays()
         t = data["t"]
         show_x = self.ch1_check.isChecked()
         show_y = self.ch2_check.isChecked()
         show_pd = self.ain_check.isChecked()
         self.lp11x_rms_curve.setData(t, data["lp11x_rms"]) if show_x else self.lp11x_rms_curve.setData([])
         self.lp11y_rms_curve.setData(t, data["lp11y_rms"]) if show_y else self.lp11y_rms_curve.setData([])
-        self.monitor_pd_curve.setData(t, data["monitor_pd"]) if show_pd else self.monitor_pd_curve.setData([])
-        self._scale_trend_plot()
+        self.monitor_pd_curve.setData(monitor["t"], monitor["ain0"]) if show_pd else self.monitor_pd_curve.setData([])
+        values = self._finite_plot_values(
+            data["lp11x_rms"] if show_x else np.array([], dtype=float),
+            data["lp11y_rms"] if show_y else np.array([], dtype=float),
+            monitor["ain0"] if show_pd else np.array([], dtype=float),
+        )
+        x_axis = t if t.size else monitor["t"]
+        self._scale_plot(self.trend_plot, x_axis, values, minimum_span=0.05)
 
     def _update_laser_monitor_plot(self) -> None:
-        data = self._trend_arrays()
+        data = self._ain_monitor_arrays(self.laser_monitor_window_s)
         t = data["t"]
+
         self.laser_power_monitor_curve.setData(t, data["laser_power"])
-        values = self._finite_plot_values(data["laser_power"])
-        self._scale_plot(self.laser_monitor_plot, t, values, minimum_span=0.5)
+        power_values = self._finite_plot_values(data["laser_power"])
+        self._scale_plot(self.laser_monitor_plot, t, power_values, minimum_span=0.5)
+
+        self.ain0_raw_curve.setData(t, data["ain0"])
+        ain_values = self._finite_plot_values(data["ain0"])
+        self._scale_plot(self.ain0_raw_plot, t, ain_values, minimum_span=0.5)
 
     def _update_scope_debug_plot(self) -> None:
-        y1 = self.latest_ch1[-MAX_TIME_PLOT_SAMPLES:] * 1000.0
-        y2 = self.latest_ch2[-MAX_TIME_PLOT_SAMPLES:] * 1000.0
+        ch1 = np.asarray(self.latest_ch1, dtype=float)
+        ch2 = np.asarray(self.latest_ch2, dtype=float)
+        fs = float(self.latest_fs)
+
+        if not np.isfinite(fs) or fs <= 0:
+            self.ch1_curve.setData([])
+            self.ch2_curve.setData([])
+            self.scope_raw_status_label.setText(
+                "Waiting for a valid acquisition frame"
+            )
+            return
+
+        n = max(ch1.size, ch2.size)
+        if n <= 0:
+            self.ch1_curve.setData([])
+            self.ch2_curve.setData([])
+            return
+
+        x = np.arange(n, dtype=float) / fs
+        x -= x[n // 2]
+        x += float(self.scope_horizontal_position_box.value()) / 1000.0
+
+        y1 = ch1 * 1000.0
+        y2 = ch2 * 1000.0
+
         if self.scope_ac_display_check.isChecked():
             if y1.size:
                 y1 = y1 - float(np.nanmean(y1))
             if y2.size:
                 y2 = y2 - float(np.nanmean(y2))
-        show_scope_in1 = self.scope_in1_check.isChecked()
-        show_scope_in2 = self.scope_in2_check.isChecked()
-        self.ch1_curve.setData(y1 if show_scope_in1 and y1.size else [])
-        self.ch2_curve.setData(y2 if show_scope_in2 and y2.size else [])
-        values = self._finite_plot_values(
-            y1 if show_scope_in1 else np.array([], dtype=float),
-            y2 if show_scope_in2 else np.array([], dtype=float),
+
+        y1 = y1 + float(self.scope_ch1_offset_box.value())
+        y2 = y2 + float(self.scope_ch2_offset_box.value())
+
+        show1 = self.scope_in1_check.isChecked()
+        show2 = self.scope_in2_check.isChecked()
+
+        self.ch1_curve.setData(x[: y1.size], y1) if show1 else self.ch1_curve.setData([])
+        self.ch2_curve.setData(x[: y2.size], y2) if show2 else self.ch2_curve.setData([])
+
+        time_div = float(self.scope_time_div_box.currentData())
+        total_span = 10.0 * time_div
+        center = float(self.scope_horizontal_position_box.value()) / 1000.0
+        self.scope_plot.setXRange(
+            center - total_span / 2.0,
+            center + total_span / 2.0,
+            padding=0,
         )
-        visible_samples = max(y1.size, y2.size, 1)
-        self.scope_plot.setXRange(0, visible_samples - 1, padding=0)
-        if values.size:
-            ymin, ymax = self._robust_limits(values, minimum_span=0.02)
-            self.scope_plot.setYRange(ymin, ymax, padding=0)
-            self.scope_raw_status_label.setText(
-                f"Raw waveform: {visible_samples} samples"
+
+        enabled_scales = []
+        if show1:
+            enabled_scales.append(float(self.scope_ch1_div_box.currentData()))
+        if show2:
+            enabled_scales.append(float(self.scope_ch2_div_box.currentData()))
+        volts_div_mv = max(enabled_scales) if enabled_scales else 100.0
+        vertical_span = 8.0 * volts_div_mv
+        vertical_center = 0.0
+        self.scope_plot.setYRange(
+            vertical_center - vertical_span / 2.0,
+            vertical_center + vertical_span / 2.0,
+            padding=0,
+        )
+
+        trigger_level = float(self.scope_trigger_level_box.value())
+        self.scope_trigger_line.setValue(trigger_level)
+        self.scope_trigger_line.setVisible(
+            self.scope_trigger_box.currentData() != "immediately"
+        )
+
+        m1 = self._scope_measurements(ch1, fs) if show1 and ch1.size else None
+        m2 = self._scope_measurements(ch2, fs) if show2 and ch2.size else None
+
+        parts = []
+        if m1:
+            parts.append(
+                f"In1: {m1['vpp']*1000:.2f} mVpp | "
+                f"{m1['rms']*1000:.2f} mVrms | "
+                f"{m1['frequency']:.2f} Hz"
             )
-        else:
-            self.scope_plot.setYRange(-0.05, 0.05, padding=0)
-            self.scope_raw_status_label.setText(
-                "Raw waveform: no In1/In2 samples in the latest frame"
+        if m2:
+            parts.append(
+                f"In2: {m2['vpp']*1000:.2f} mVpp | "
+                f"{m2['rms']*1000:.2f} mVrms | "
+                f"{m2['frequency']:.2f} Hz"
             )
-        data = self._trend_arrays()
-        t = data["t"]
-        self.scope_in1_trend_curve.setData(
-            t, data["lp11x_rms"]
-        ) if show_scope_in1 else self.scope_in1_trend_curve.setData([])
-        self.scope_in2_trend_curve.setData(
-            t, data["lp11y_rms"]
-        ) if show_scope_in2 else self.scope_in2_trend_curve.setData([])
-        trend_values = self._finite_plot_values(
-            data["lp11x_rms"] if show_scope_in1 else np.array([], dtype=float),
-            data["lp11y_rms"] if show_scope_in2 else np.array([], dtype=float),
+        parts.append(
+            f"Trigger: {self.scope_trigger_mode_box.currentText()} / "
+            f"{self.scope_trigger_box.currentText()} / "
+            f"{trigger_level:.2f} mV"
         )
-        self._scale_plot(
-            self.scope_trend_plot,
-            t,
-            trend_values,
-            minimum_span=0.5,
+        self.scope_measurements_label.setText("   ||   ".join(parts))
+
+        frame_duration = n / fs
+        self.scope_raw_status_label.setText(
+            f"{n} samples | {fs/1e6:.3f} MSa/s | "
+            f"frame {frame_duration*1e3:.3f} ms | "
+            f"{time_div*1e3:.3f} ms/div"
         )
+
+        if self.scope_trigger_mode_box.currentText() == "Single":
+            self.scope_debug_running = False
+            self._sync_view_run_buttons()
+
+    @staticmethod
+    def _scope_measurements(values: np.ndarray, fs: float) -> dict[str, float]:
+        arr = np.asarray(values, dtype=float)
+        arr = arr[np.isfinite(arr)]
+        if arr.size < 4:
+            return {"vpp": np.nan, "rms": np.nan, "mean": np.nan, "frequency": np.nan}
+
+        mean = float(np.mean(arr))
+        centered = arr - mean
+        vpp = float(np.max(arr) - np.min(arr))
+        rms = float(np.sqrt(np.mean(centered * centered)))
+
+        # Robust threshold crossing estimate. It is intentionally lightweight
+        # and used only for display; FFT remains the precision frequency tool.
+        threshold = 0.5 * (float(np.max(arr)) + float(np.min(arr)))
+        above = arr >= threshold
+        crossings = np.flatnonzero((~above[:-1]) & above[1:])
+        frequency = np.nan
+        if crossings.size >= 2:
+            periods = np.diff(crossings) / fs
+            valid = periods[periods > 0]
+            if valid.size:
+                frequency = float(1.0 / np.median(valid))
+
+        return {
+            "vpp": vpp,
+            "rms": rms,
+            "mean": mean,
+            "frequency": frequency,
+        }
+
+    def scope_auto_set(self) -> None:
+        values = []
+        if self.scope_in1_check.isChecked() and self.latest_ch1.size:
+            values.append(np.asarray(self.latest_ch1, dtype=float))
+        if self.scope_in2_check.isChecked() and self.latest_ch2.size:
+            values.append(np.asarray(self.latest_ch2, dtype=float))
+        if not values or not np.isfinite(self.latest_fs) or self.latest_fs <= 0:
+            return
+
+        combined = np.concatenate(values)
+        span_mv = max(1.0, float(np.nanmax(combined) - np.nanmin(combined)) * 1000.0)
+        target_mv_div = span_mv / 6.0
+        for box in (self.scope_ch1_div_box, self.scope_ch2_div_box):
+            best = min(
+                range(box.count()),
+                key=lambda i: abs(float(box.itemData(i)) - target_mv_div),
+            )
+            box.setCurrentIndex(best)
+
+        measurement = self._scope_measurements(values[0], float(self.latest_fs))
+        freq = measurement.get("frequency", np.nan)
+        if np.isfinite(freq) and freq > 0:
+            target_time_div = 2.0 / (10.0 * freq)
+            best = min(
+                range(self.scope_time_div_box.count()),
+                key=lambda i: abs(
+                    float(self.scope_time_div_box.itemData(i)) - target_time_div
+                ),
+            )
+            self.scope_time_div_box.setCurrentIndex(best)
+
+        self._update_scope_debug_plot()
+
+    def capture_scope_single(self) -> None:
+        self.scope_trigger_mode_box.setCurrentText("Single")
+        self.scope_debug_running = True
+        self._sync_view_run_buttons()
+        self._update_scope_debug_plot()
 
     def _update_xy_plot(self) -> None:
         if not (self.ch1_check.isChecked() and self.ch2_check.isChecked()):
@@ -2801,7 +3138,16 @@ class DiamondLevMainWindow(QMainWindow):
         self.trend_window_s = float(self.trend_window_box.currentData())
         self._trim_trends()
         self._trim_live_waveforms()
+        self._trim_ain_monitor()
         self._update_channel_visibility()
+
+    def set_laser_monitor_window(self) -> None:
+        self.laser_monitor_window_s = float(
+            self.laser_monitor_window_box.currentData()
+        )
+        self._trim_ain_monitor()
+        if self.laser_monitor_running:
+            self._update_laser_monitor_plot()
 
     def clear_trends(self) -> None:
         self.trend_time.clear()
@@ -2814,6 +3160,9 @@ class DiamondLevMainWindow(QMainWindow):
         self.live_wave_time.clear()
         self.live_wave_in1.clear()
         self.live_wave_in2.clear()
+        self.ain_monitor_time.clear()
+        self.ain0_monitor_values.clear()
+        self.laser_power_monitor_values.clear()
         self._update_channel_visibility()
         self.status_bar.setText("Trends cleared")
 
@@ -2867,41 +3216,162 @@ class DiamondLevMainWindow(QMainWindow):
     def _handle_spectrum_result(self, result: object) -> None:
         data = dict(result)
         self.fft_progress.setValue(int(data.get("progress", 0)))
+        elapsed = float(data.get("elapsed_s", 0.0))
+        duration = float(data.get("duration_s", self.spectrum_duration_s))
         self.fft_elapsed_label.setText(
-            f"Elapsed: {self._format_duration(float(data.get('elapsed_s', 0.0)))} / "
-            f"{self._format_duration(float(data.get('duration_s', self.spectrum_duration_s)))}"
+            f"Elapsed: {self._format_duration(elapsed)} / "
+            f"{self._format_duration(duration)}"
         )
+
         if data.get("clear"):
             self.spectrum_recording = False
             self.fft1_curve.setData([])
             self.fft2_curve.setData([])
+            self.fft1_peak_marker.setData([])
+            self.fft2_peak_marker.setData([])
+            self.fft_in1_peak_value.setText("---")
+            self.fft_in2_peak_value.setText("---")
+            self.fft_resolution_value.setText("---")
+            self.fft_record_value.setText("---")
             self.peak_label.setText("Peaks: ---")
             return
+
         if data.get("progress_only"):
-            self.peak_label.setText(" | ".join(data.get("messages", ["Collecting record..."])))
+            self.peak_label.setText(
+                " | ".join(data.get("messages", ["Collecting record..."]))
+            )
             return
 
         self.fft_plot.setLabel(
-            "left", "Amplitude", units="dB" if self.log_fft_check.isChecked() else "V"
+            "left",
+            "Amplitude spectral magnitude",
+            units="dB" if self.log_fft_check.isChecked() else "V",
         )
+
         if data.get("complete"):
             self.spectrum_recording = False
-        self.fft1_curve.setData(data.get("f1", []), data.get("y1", []))
-        self.fft2_curve.setData(data.get("f2", []), data.get("y2", []))
-        self.peak_label.setText(" | ".join(data.get("messages", ["Peaks: ---"])))
+
+        f1 = np.asarray(data.get("f1", []), dtype=float)
+        y1 = np.asarray(data.get("y1", []), dtype=float)
+        f2 = np.asarray(data.get("f2", []), dtype=float)
+        y2 = np.asarray(data.get("y2", []), dtype=float)
+
+        self.fft1_curve.setData(f1, y1)
+        self.fft2_curve.setData(f2, y2)
+        self._update_fft_peak_display(
+            f1,
+            y1,
+            self.fft1_peak_marker,
+            self.fft_in1_peak_value,
+        )
+        self._update_fft_peak_display(
+            f2,
+            y2,
+            self.fft2_peak_marker,
+            self.fft_in2_peak_value,
+        )
+
+        df = float(data.get("fft_df_hz", np.nan))
+        if not np.isfinite(df):
+            if f1.size > 1:
+                df = float(np.median(np.diff(f1)))
+            elif f2.size > 1:
+                df = float(np.median(np.diff(f2)))
+        self.fft_resolution_value.setText(
+            f"{df:.5g} Hz" if np.isfinite(df) else "---"
+        )
+        self.fft_record_value.setText(
+            f"{duration:g} s | {self.spectrum_window.title()} window"
+        )
+        self.peak_label.setText(
+            " | ".join(data.get("messages", ["Peaks: ---"]))
+        )
+
+        combined = self._finite_plot_values(y1, y2)
+        if combined.size:
+            ymin, ymax = self._robust_limits(combined, minimum_span=20.0)
+            self.fft_plot.setYRange(ymin, ymax, padding=0.05)
+        self.fft_plot.setXRange(
+            float(self.fft_min_box.value()),
+            float(self.fft_max_box.value()),
+            padding=0,
+        )
+
+    def _update_fft_peak_display(
+        self,
+        frequency: np.ndarray,
+        amplitude: np.ndarray,
+        marker: pg.ScatterPlotItem,
+        label: QLabel,
+    ) -> None:
+        if frequency.size == 0 or amplitude.size == 0:
+            marker.setData([])
+            label.setText("---")
+            return
+
+        valid = np.isfinite(frequency) & np.isfinite(amplitude)
+        if not np.any(valid):
+            marker.setData([])
+            label.setText("---")
+            return
+
+        f = frequency[valid]
+        y = amplitude[valid]
+        index = int(np.argmax(y))
+        peak_f = float(f[index])
+        peak_y = float(y[index])
+
+        if self.fft_show_markers_check.isChecked():
+            marker.setData([peak_f], [peak_y])
+        else:
+            marker.setData([])
+
+        unit = "dB" if self.log_fft_check.isChecked() else "V"
+        label.setText(f"{peak_f:.4g} Hz | {peak_y:.3g} {unit}")
 
     def _handle_live_spectrum_result(self, result: object) -> None:
         if self._active_tab_name() != "Spectrum" or not self.live_fft_check.isChecked():
             return
+
         data = dict(result)
+        f1 = np.asarray(data.get("f1", []), dtype=float)
+        y1 = np.asarray(data.get("y1", []), dtype=float)
+        f2 = np.asarray(data.get("f2", []), dtype=float)
+        y2 = np.asarray(data.get("y2", []), dtype=float)
+
         if self.ch1_check.isChecked():
-            self.fft1_curve.setData(data.get("f1", []), data.get("y1", []))
+            self.fft1_curve.setData(f1, y1)
+            self._update_fft_peak_display(
+                f1, y1, self.fft1_peak_marker, self.fft_in1_peak_value
+            )
         else:
             self.fft1_curve.setData([])
+            self.fft1_peak_marker.setData([])
+            self.fft_in1_peak_value.setText("---")
+
         if self.ch2_check.isChecked():
-            self.fft2_curve.setData(data.get("f2", []), data.get("y2", []))
+            self.fft2_curve.setData(f2, y2)
+            self._update_fft_peak_display(
+                f2, y2, self.fft2_peak_marker, self.fft_in2_peak_value
+            )
         else:
             self.fft2_curve.setData([])
+            self.fft2_peak_marker.setData([])
+            self.fft_in2_peak_value.setText("---")
+
+        df = float(data.get("fft_df_hz", np.nan))
+        if not np.isfinite(df):
+            if f1.size > 1:
+                df = float(np.median(np.diff(f1)))
+            elif f2.size > 1:
+                df = float(np.median(np.diff(f2)))
+        self.fft_resolution_value.setText(
+            f"{df:.5g} Hz" if np.isfinite(df) else "---"
+        )
+        buffer_duration = float(data.get("buffer_duration_s", 2.0))
+        self.fft_record_value.setText(
+            f"Live rolling buffer: {buffer_duration:g} s"
+        )
         self.peak_label.setText("Live FFT preview")
 
     def set_acquisition_interval_ms(self, interval_ms: int) -> None:
@@ -3161,14 +3631,18 @@ class DiamondLevMainWindow(QMainWindow):
             return
         self.log_row_requested.emit(
             [
+                "acquisition",
                 packet["timestamp"],
                 ch1_mean,
                 ch1_rms,
                 ch2_mean,
                 ch2_rms,
                 self.latest_ain,
+                self._laser_power_mw(self.latest_ain),
                 self.latest_fs,
                 "ON" if self.laser_on else "OFF",
+                "",
+                "",
             ]
         )
 
@@ -3177,23 +3651,13 @@ class DiamondLevMainWindow(QMainWindow):
         ch1_rms: float | None = None,
         ch2_rms: float | None = None,
         scpi_state: str | None = None,
-        native_state: str | None = None,
     ) -> None:
-        scpi_connected = self.rp is not None and self.rp.is_connected
-        native_connected = bool(getattr(self, "native_server_ready", False))
-        connected = scpi_connected or native_connected
-        if scpi_connected:
-            self.connection_state_label.setText("SCPI connected")
-        elif native_connected:
-            self.connection_state_label.setText("Native connected")
-        else:
-            self.connection_state_label.setText("Disconnected")
+        connected = self.rp is not None and self.rp.is_connected
+        self.connection_state_label.setText("Connected" if connected else "Disconnected")
         if scpi_state is not None:
             self.scpi_state_label.setText(scpi_state)
-        elif scpi_connected:
-            self.scpi_state_label.setText("Running")
-        if native_state is not None and hasattr(self, "native_state_label"):
-            self.native_state_label.setText(native_state)
+        elif connected:
+            self.scpi_state_label.setText("Ready")
         self.monitor_pd_value.setText(self._format_monitor_pd(self.latest_ain))
         self.lp11x_rms_value.setText(self._format_detector_rms(ch1_rms))
         self.lp11y_rms_value.setText(self._format_detector_rms(ch2_rms))
@@ -3243,9 +3707,6 @@ class DiamondLevMainWindow(QMainWindow):
         if self.slow_monitor_thread:
             self.slow_monitor_thread.quit()
             self.slow_monitor_thread.wait(1000)
-        if self.native_startup_thread:
-            self.native_startup_thread.quit()
-            self.native_startup_thread.wait(1000)
         if self.rp:
             self.rp.close()
         self.log_stop_requested.emit()

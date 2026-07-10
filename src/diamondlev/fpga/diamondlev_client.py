@@ -10,7 +10,6 @@ from numpy.typing import NDArray
 
 from diamondlev.fpga.registers import DEFAULT_MONITOR_PORT
 
-
 logger = logging.getLogger("diamondlev")
 
 DLV_MAGIC = b"DLV1"
@@ -22,7 +21,11 @@ class DiamondLevFpgaProtocolError(RuntimeError):
 
 
 class DiamondLevFpgaClient:
-    """PC-side client for the DiamondLev-native Red Pitaya server."""
+    """PC-side client for the DiamondLev-native Red Pitaya server.
+
+    This is the single low-level protocol client.  It handles fast scope
+    frames, DIO, slow analog inputs, and generator commands through port 2222.
+    """
 
     def __init__(
         self,
@@ -62,11 +65,17 @@ class DiamondLevFpgaClient:
     def identify(self) -> str:
         return self.query_text("IDN")
 
+    def status(self) -> str:
+        return self.query_text("STATUS")
+
     def query_text(self, command: str) -> str:
         with self._lock:
             sock = self._require_socket()
             sock.sendall((command.rstrip() + "\n").encode("ascii"))
-            return self._recv_line().decode(errors="replace").strip()
+            response = self._recv_line().decode(errors="replace").strip()
+            if response.startswith("ERR"):
+                raise DiamondLevFpgaProtocolError(response)
+            return response
 
     def read_scope(
         self,
@@ -77,8 +86,38 @@ class DiamondLevFpgaClient:
         channels &= 0x3
         if channels == 0:
             return np.array([], dtype=np.float64), np.array([], dtype=np.float64)
-
         return self._read_binary_frame(f"READ_SCOPE {int(decimation)} {int(length)} {int(channels)}")
+
+    def read_triggered_scope(
+        self,
+        decimation: int,
+        length: int = 2_048,
+        channels: int = 3,
+        source: str = "ch1_positive_edge",
+        level_v: float = 0.0,
+        pretrigger: float = 0.30,
+        timeout_ms: int = 1_000,
+        mode: str = "auto",
+    ) -> tuple[NDArray[np.float64], NDArray[np.float64]]:
+        channels &= 0x3
+        if channels == 0:
+            return np.array([], dtype=np.float64), np.array([], dtype=np.float64)
+
+        command = (
+            f"READ_TRIGGERED_SCOPE {int(decimation)} {int(length)} "
+            f"{int(channels)} {source} {float(level_v):.12g} "
+            f"{float(pretrigger):.6g} {int(timeout_ms)} {mode}"
+        )
+        with self._lock:
+            sock = self._require_socket()
+            previous_timeout = sock.gettimeout()
+            try:
+                sock.settimeout(
+                    max(self.timeout_s, timeout_ms / 1000.0 + 1.0)
+                )
+                return self._read_binary_frame(command)
+            finally:
+                sock.settimeout(previous_timeout)
 
     def start_stream(self, decimation: int, channels: int = 3, chunk_length: int = 2_048) -> str:
         return self.query_text(
@@ -98,8 +137,22 @@ class DiamondLevFpgaClient:
             return np.array([], dtype=np.float64), np.array([], dtype=np.float64)
         return self._read_binary_frame(f"READ_STREAM {int(chunk_length)} {int(channels)}")
 
-    def status(self) -> str:
-        return self.query_text("STATUS")
+    def set_dio(self, pin: str, state: bool) -> str:
+        return self.query_text(f"SET_DIO {pin} {1 if state else 0}")
+
+    def get_dio(self, pin: str) -> bool:
+        response = self.query_text(f"GET_DIO {pin}")
+        parts = response.split()
+        if len(parts) != 3 or parts[0] != "DIO":
+            raise DiamondLevFpgaProtocolError(f"Unexpected GET_DIO response: {response!r}")
+        return parts[2] == "1"
+
+    def get_ain(self, channel: int | str = 0) -> float:
+        response = self.query_text(f"GET_AIN {channel}")
+        parts = response.split()
+        if len(parts) < 2 or not parts[0].startswith("AIN"):
+            raise DiamondLevFpgaProtocolError(f"Unexpected GET_AIN response: {response!r}")
+        return float(parts[1])
 
     def set_asg(
         self,
@@ -122,7 +175,6 @@ class DiamondLevFpgaClient:
         with self._lock:
             sock = self._require_socket()
             sock.sendall((command.rstrip() + "\n").encode("ascii"))
-
             prefix = self._recv_exact(4)
             if prefix.startswith(b"ERR "):
                 message = prefix + self._recv_line()
@@ -142,16 +194,19 @@ class DiamondLevFpgaClient:
             channel_count = int(bool(frame_channels & 0x1)) + int(bool(frame_channels & 0x2))
             sample_count = int(frame_length) * channel_count
             payload = self._recv_exact(sample_count * 4)
-            values = np.frombuffer(payload, dtype="<f4").astype(np.float64, copy=True)
+            values = np.frombuffer(payload, dtype="<f4").astype(np.float64, copy=False)
 
             offset = 0
-            ch1 = np.array([], dtype=np.float64)
-            ch2 = np.array([], dtype=np.float64)
             if frame_channels & 0x1:
-                ch1 = values[offset : offset + frame_length]
+                ch1 = values[offset : offset + frame_length].copy()
                 offset += frame_length
+            else:
+                ch1 = np.array([], dtype=np.float64)
+
             if frame_channels & 0x2:
-                ch2 = values[offset : offset + frame_length]
+                ch2 = values[offset : offset + frame_length].copy()
+            else:
+                ch2 = np.array([], dtype=np.float64)
             return ch1, ch2
 
     def _require_socket(self) -> socket.socket:
