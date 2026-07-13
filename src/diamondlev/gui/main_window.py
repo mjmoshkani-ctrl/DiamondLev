@@ -14,6 +14,7 @@ from PyQt6.QtWidgets import (
     QCheckBox,
     QComboBox,
     QDoubleSpinBox,
+    QDial,
     QFileDialog,
     QFrame,
     QGridLayout,
@@ -61,6 +62,165 @@ if not logger.handlers:
         level=logging.INFO,
         format="%(asctime)s %(levelname)s %(name)s: %(message)s",
     )
+
+
+class SteppedScopeDial(QWidget):
+    currentIndexChanged = pyqtSignal(int)
+
+    def __init__(
+        self,
+        title: str,
+        items: list[tuple[str, float]],
+        current_text: str,
+        parent: QWidget | None = None,
+    ) -> None:
+        super().__init__(parent)
+        self._items = list(items)
+        layout = QVBoxLayout(self)
+        layout.setContentsMargins(4, 2, 4, 2)
+        layout.setSpacing(2)
+
+        title_label = QLabel(title)
+        title_label.setObjectName("scopeDialTitle")
+        title_label.setAlignment(pg.QtCore.Qt.AlignmentFlag.AlignCenter)
+        layout.addWidget(title_label)
+
+        self.dial = QDial()
+        self.dial.setObjectName("scopeDial")
+        self.dial.setNotchesVisible(True)
+        self.dial.setWrapping(False)
+        self.dial.setRange(0, max(0, len(self._items) - 1))
+        self.dial.setMinimumSize(82, 82)
+        self.dial.setMaximumSize(104, 104)
+        layout.addWidget(
+            self.dial,
+            alignment=pg.QtCore.Qt.AlignmentFlag.AlignHCenter,
+        )
+
+        self.value_label = QLabel()
+        self.value_label.setObjectName("scopeDialValue")
+        self.value_label.setAlignment(pg.QtCore.Qt.AlignmentFlag.AlignCenter)
+        layout.addWidget(self.value_label)
+
+        self.dial.valueChanged.connect(self._dial_changed)
+        self.setCurrentText(current_text)
+
+    def _dial_changed(self, index: int) -> None:
+        self._update_label()
+        self.currentIndexChanged.emit(index)
+
+    def _update_label(self) -> None:
+        if self._items:
+            self.value_label.setText(self._items[self.dial.value()][0])
+        else:
+            self.value_label.setText("---")
+
+    def currentData(self) -> float | None:
+        return self._items[self.dial.value()][1] if self._items else None
+
+    def currentText(self) -> str:
+        return self._items[self.dial.value()][0] if self._items else ""
+
+    def setCurrentText(self, text: str) -> None:
+        for index, (label, _value) in enumerate(self._items):
+            if label == text:
+                self.setCurrentIndex(index)
+                return
+        self._update_label()
+
+    def setCurrentIndex(self, index: int) -> None:
+        if not self._items:
+            return
+        self.dial.setValue(max(0, min(int(index), self.count() - 1)))
+        self._update_label()
+
+    def count(self) -> int:
+        return len(self._items)
+
+    def itemData(self, index: int) -> float | None:
+        if 0 <= index < len(self._items):
+            return self._items[index][1]
+        return None
+
+
+class ContinuousScopeDial(QWidget):
+    valueChanged = pyqtSignal(float)
+
+    def __init__(
+        self,
+        title: str,
+        minimum: float,
+        maximum: float,
+        value: float = 0.0,
+        decimals: int = 2,
+        suffix: str = "",
+        steps: int = 400,
+        parent: QWidget | None = None,
+    ) -> None:
+        super().__init__(parent)
+        self._minimum = float(minimum)
+        self._maximum = float(maximum)
+        self._decimals = int(decimals)
+        self._suffix = str(suffix)
+        self._steps = max(20, int(steps))
+
+        layout = QVBoxLayout(self)
+        layout.setContentsMargins(4, 2, 4, 2)
+        layout.setSpacing(2)
+
+        title_label = QLabel(title)
+        title_label.setObjectName("scopeDialTitle")
+        title_label.setAlignment(pg.QtCore.Qt.AlignmentFlag.AlignCenter)
+        layout.addWidget(title_label)
+
+        self.dial = QDial()
+        self.dial.setObjectName("scopeDial")
+        self.dial.setNotchesVisible(True)
+        self.dial.setWrapping(False)
+        self.dial.setRange(0, self._steps)
+        self.dial.setMinimumSize(82, 82)
+        self.dial.setMaximumSize(104, 104)
+        layout.addWidget(
+            self.dial,
+            alignment=pg.QtCore.Qt.AlignmentFlag.AlignHCenter,
+        )
+
+        self.value_label = QLabel()
+        self.value_label.setObjectName("scopeDialValue")
+        self.value_label.setAlignment(pg.QtCore.Qt.AlignmentFlag.AlignCenter)
+        layout.addWidget(self.value_label)
+
+        self.dial.valueChanged.connect(self._dial_changed)
+        self.setValue(value)
+
+    def _position_to_value(self, position: int) -> float:
+        fraction = float(position) / float(self._steps)
+        return self._minimum + fraction * (self._maximum - self._minimum)
+
+    def _value_to_position(self, value: float) -> int:
+        fraction = (float(value) - self._minimum) / (
+            self._maximum - self._minimum
+        )
+        return int(round(max(0.0, min(1.0, fraction)) * self._steps))
+
+    def _dial_changed(self, position: int) -> None:
+        value = self._position_to_value(position)
+        self._update_label(value)
+        self.valueChanged.emit(value)
+
+    def _update_label(self, value: float | None = None) -> None:
+        if value is None:
+            value = self.value()
+        self.value_label.setText(
+            f"{value:.{self._decimals}f}{self._suffix}"
+        )
+
+    def value(self) -> float:
+        return self._position_to_value(self.dial.value())
+
+    def setValue(self, value: float) -> None:
+        self.dial.setValue(self._value_to_position(value))
+        self._update_label()
 
 
 class RedPitayaStartupWorker(QObject):
@@ -893,7 +1053,10 @@ class DiamondLevMainWindow(QMainWindow):
         self.live_view_running = True
         self.laser_monitor_running = False
         self.xy_running = False
-        self.scope_debug_running = True
+        self.scope_debug_running = False
+        self.scope_single_waiting = False
+        self.scope_single_armed_at = 0.0
+        self._last_scope_plot_monotonic = 0.0
 
         self.logging = False
         self.acquisition_interval_ms = 50
@@ -1079,9 +1242,6 @@ class DiamondLevMainWindow(QMainWindow):
         self.tabs.setCurrentIndex(index)
         for button_index, button in enumerate(self.nav_buttons):
             button.setChecked(button_index == index)
-        if self._active_tab_name() == "Scope":
-            self.scope_debug_running = True
-            self._sync_view_run_buttons()
         self._update_active_tab_plot()
 
     def _active_tab_name(self) -> str:
@@ -1534,6 +1694,9 @@ class DiamondLevMainWindow(QMainWindow):
         self.scope_trigger_mode_box = QComboBox()
         self.scope_trigger_mode_box.addItems(["Auto", "Normal", "Single"])
         self.scope_trigger_mode_box.setCurrentText("Auto")
+        self.scope_trigger_mode_box.currentTextChanged.connect(
+            lambda _text: self.update_pyrpl_scope_settings()
+        )
 
         self.scope_trigger_box = QComboBox()
         for label, value in (
@@ -1548,13 +1711,14 @@ class DiamondLevMainWindow(QMainWindow):
             lambda _index: self.update_pyrpl_scope_settings()
         )
 
-        self.scope_trigger_level_box = QDoubleSpinBox()
-        self.scope_trigger_level_box.setRange(-1000.0, 1000.0)
-        self.scope_trigger_level_box.setValue(0.0)
-        self.scope_trigger_level_box.setDecimals(2)
-        self.scope_trigger_level_box.setSuffix(" mV")
-        self.scope_trigger_level_box.setButtonSymbols(
-            QAbstractSpinBox.ButtonSymbols.NoButtons
+        self.scope_trigger_level_box = ContinuousScopeDial(
+            "TRIGGER LEVEL",
+            -1000.0,
+            1000.0,
+            value=0.0,
+            decimals=1,
+            suffix=" mV",
+            steps=800,
         )
         self.scope_trigger_level_box.valueChanged.connect(
             lambda _value: self.update_pyrpl_scope_settings()
@@ -1569,8 +1733,7 @@ class DiamondLevMainWindow(QMainWindow):
         trigger_layout.addWidget(self.scope_trigger_mode_box, 0, 1)
         trigger_layout.addWidget(QLabel("Source / edge"), 0, 2)
         trigger_layout.addWidget(self.scope_trigger_box, 0, 3)
-        trigger_layout.addWidget(QLabel("Level"), 0, 4)
-        trigger_layout.addWidget(self.scope_trigger_level_box, 0, 5)
+        trigger_layout.addWidget(self.scope_trigger_level_box, 0, 4, 2, 2)
         trigger_layout.addWidget(self.scope_average_check, 0, 6)
         trigger_layout.setColumnStretch(7, 1)
         layout.addWidget(trigger_panel)
@@ -1582,79 +1745,109 @@ class DiamondLevMainWindow(QMainWindow):
         scale_layout.setHorizontalSpacing(10)
         scale_layout.setVerticalSpacing(6)
 
-        self.scope_time_div_box = QComboBox()
-        for label, seconds in (
-            ("50 us/div", 50e-6),
-            ("100 us/div", 100e-6),
-            ("200 us/div", 200e-6),
-            ("500 us/div", 500e-6),
-            ("1 ms/div", 1e-3),
-            ("2 ms/div", 2e-3),
-            ("5 ms/div", 5e-3),
-            ("10 ms/div", 10e-3),
-            ("20 ms/div", 20e-3),
-            ("50 ms/div", 50e-3),
-            ("100 ms/div", 100e-3),
-        ):
-            self.scope_time_div_box.addItem(label, seconds)
-        self.scope_time_div_box.setCurrentText("100 us/div")
+        self.scope_time_div_box = SteppedScopeDial(
+            "TIME / DIV",
+            [
+                ("50 us/div", 50e-6),
+                ("100 us/div", 100e-6),
+                ("200 us/div", 200e-6),
+                ("500 us/div", 500e-6),
+                ("1 ms/div", 1e-3),
+                ("2 ms/div", 2e-3),
+                ("5 ms/div", 5e-3),
+                ("10 ms/div", 10e-3),
+                ("20 ms/div", 20e-3),
+                ("50 ms/div", 50e-3),
+                ("100 ms/div", 100e-3),
+            ],
+            "100 us/div",
+        )
         self.scope_time_div_box.currentIndexChanged.connect(
             lambda _index: self._update_scope_debug_plot()
         )
 
-        self.scope_horizontal_position_box = QDoubleSpinBox()
-        self.scope_horizontal_position_box.setRange(-1000.0, 1000.0)
-        self.scope_horizontal_position_box.setDecimals(3)
-        self.scope_horizontal_position_box.setSuffix(" ms")
-        self.scope_horizontal_position_box.setButtonSymbols(
-            QAbstractSpinBox.ButtonSymbols.NoButtons
+        self.scope_horizontal_position_box = ContinuousScopeDial(
+            "HORIZONTAL POSITION",
+            -1000.0,
+            1000.0,
+            value=0.0,
+            decimals=1,
+            suffix=" ms",
+            steps=800,
         )
         self.scope_horizontal_position_box.valueChanged.connect(
             lambda _value: self._update_scope_debug_plot()
         )
 
-        self.scope_ch1_div_box = QComboBox()
-        self.scope_ch2_div_box = QComboBox()
-        for box in (self.scope_ch1_div_box, self.scope_ch2_div_box):
-            for label, mv in (
-                ("10 mV/div", 10.0),
-                ("20 mV/div", 20.0),
-                ("50 mV/div", 50.0),
-                ("100 mV/div", 100.0),
-                ("200 mV/div", 200.0),
-                ("500 mV/div", 500.0),
-                ("1 V/div", 1000.0),
-            ):
-                box.addItem(label, mv)
-            box.setCurrentText("200 mV/div")
-            box.currentIndexChanged.connect(
-                lambda _index: self._update_scope_debug_plot()
-            )
+        volts_div_items = [
+            ("10 mV/div", 10.0),
+            ("20 mV/div", 20.0),
+            ("50 mV/div", 50.0),
+            ("100 mV/div", 100.0),
+            ("200 mV/div", 200.0),
+            ("500 mV/div", 500.0),
+            ("1 V/div", 1000.0),
+        ]
+        self.scope_ch1_div_box = SteppedScopeDial(
+            "CH1 VOLTS / DIV",
+            volts_div_items,
+            "200 mV/div",
+        )
+        self.scope_ch2_div_box = SteppedScopeDial(
+            "CH2 VOLTS / DIV",
+            volts_div_items,
+            "200 mV/div",
+        )
+        self.scope_ch1_div_box.currentIndexChanged.connect(
+            lambda _index: self._update_scope_debug_plot()
+        )
+        self.scope_ch2_div_box.currentIndexChanged.connect(
+            lambda _index: self._update_scope_debug_plot()
+        )
 
-        self.scope_ch1_offset_box = QDoubleSpinBox()
-        self.scope_ch2_offset_box = QDoubleSpinBox()
-        for box in (self.scope_ch1_offset_box, self.scope_ch2_offset_box):
-            box.setRange(-5000.0, 5000.0)
-            box.setDecimals(2)
-            box.setSuffix(" mV")
-            box.setButtonSymbols(QAbstractSpinBox.ButtonSymbols.NoButtons)
-            box.valueChanged.connect(
-                lambda _value: self._update_scope_debug_plot()
-            )
+        self.scope_ch1_offset_box = ContinuousScopeDial(
+            "CH1 POSITION",
+            -5000.0,
+            5000.0,
+            value=0.0,
+            decimals=1,
+            suffix=" mV",
+            steps=1000,
+        )
+        self.scope_ch2_offset_box = ContinuousScopeDial(
+            "CH2 POSITION",
+            -5000.0,
+            5000.0,
+            value=0.0,
+            decimals=1,
+            suffix=" mV",
+            steps=1000,
+        )
+        self.scope_ch1_offset_box.valueChanged.connect(
+            lambda _value: self._update_scope_debug_plot()
+        )
+        self.scope_ch2_offset_box.valueChanged.connect(
+            lambda _value: self._update_scope_debug_plot()
+        )
 
-        scale_layout.addWidget(QLabel("Time"), 0, 0)
-        scale_layout.addWidget(self.scope_time_div_box, 0, 1)
-        scale_layout.addWidget(QLabel("Horizontal position"), 0, 2)
-        scale_layout.addWidget(self.scope_horizontal_position_box, 0, 3)
-        scale_layout.addWidget(QLabel("In1 scale"), 1, 0)
-        scale_layout.addWidget(self.scope_ch1_div_box, 1, 1)
-        scale_layout.addWidget(QLabel("In1 offset"), 1, 2)
-        scale_layout.addWidget(self.scope_ch1_offset_box, 1, 3)
-        scale_layout.addWidget(QLabel("In2 scale"), 1, 4)
-        scale_layout.addWidget(self.scope_ch2_div_box, 1, 5)
-        scale_layout.addWidget(QLabel("In2 offset"), 1, 6)
-        scale_layout.addWidget(self.scope_ch2_offset_box, 1, 7)
-        scale_layout.setColumnStretch(8, 1)
+        horizontal_group = QGroupBox("HORIZONTAL")
+        horizontal_layout = QHBoxLayout(horizontal_group)
+        horizontal_layout.setContentsMargins(8, 4, 8, 4)
+        horizontal_layout.addWidget(self.scope_time_div_box)
+        horizontal_layout.addWidget(self.scope_horizontal_position_box)
+
+        vertical_group = QGroupBox("VERTICAL")
+        vertical_layout = QHBoxLayout(vertical_group)
+        vertical_layout.setContentsMargins(8, 4, 8, 4)
+        vertical_layout.addWidget(self.scope_ch1_div_box)
+        vertical_layout.addWidget(self.scope_ch1_offset_box)
+        vertical_layout.addWidget(self.scope_ch2_div_box)
+        vertical_layout.addWidget(self.scope_ch2_offset_box)
+
+        scale_layout.addWidget(horizontal_group, 0, 0)
+        scale_layout.addWidget(vertical_group, 0, 1)
+        scale_layout.setColumnStretch(0, 1)
+        scale_layout.setColumnStretch(1, 2)
         layout.addWidget(scale_panel)
 
         self.scope_plot = pg.PlotWidget()
@@ -2661,12 +2854,17 @@ class DiamondLevMainWindow(QMainWindow):
         self.status_bar.setText("XY plot stopped")
 
     def start_scope_debug_view(self) -> None:
+        if self.scope_trigger_mode_box.currentText() == "Single":
+            self.scope_trigger_mode_box.setCurrentText("Normal")
+        self.scope_single_waiting = False
         self.scope_debug_running = True
+        self.update_pyrpl_scope_settings()
         self._sync_view_run_buttons()
         self._update_scope_debug_plot()
         self.status_bar.setText("Scope running")
 
     def stop_scope_debug_view(self) -> None:
+        self.scope_single_waiting = False
         self.scope_debug_running = False
         self._sync_view_run_buttons()
         self.status_bar.setText("Scope stopped")
@@ -2727,7 +2925,19 @@ class DiamondLevMainWindow(QMainWindow):
         elif active_tab == "Laser Monitor" and self.laser_monitor_running:
             self._update_laser_monitor_plot()
         elif active_tab == "Scope" and self.scope_debug_running:
-            self._update_scope_debug_plot()
+            packet_timestamp = float(packet.get("timestamp", 0.0))
+            if self.scope_single_waiting:
+                if packet_timestamp >= self.scope_single_armed_at:
+                    self._update_scope_debug_plot()
+                    self.scope_single_waiting = False
+                    self.scope_debug_running = False
+                    self._sync_view_run_buttons()
+                    self.status_bar.setText("Single triggered capture complete")
+            else:
+                plot_now = time.monotonic()
+                if plot_now - self._last_scope_plot_monotonic >= (1.0 / 12.0):
+                    self._update_scope_debug_plot()
+                    self._last_scope_plot_monotonic = plot_now
         elif (
             active_tab == "XY"
             and self.xy_running
@@ -3016,10 +3226,6 @@ class DiamondLevMainWindow(QMainWindow):
             f"{time_div*1e3:.3f} ms/div"
         )
 
-        if self.scope_trigger_mode_box.currentText() == "Single":
-            self.scope_debug_running = False
-            self._sync_view_run_buttons()
-
     @staticmethod
     def _scope_measurements(values: np.ndarray, fs: float) -> dict[str, float]:
         arr = np.asarray(values, dtype=float)
@@ -3086,9 +3292,14 @@ class DiamondLevMainWindow(QMainWindow):
 
     def capture_scope_single(self) -> None:
         self.scope_trigger_mode_box.setCurrentText("Single")
+        self.scope_single_armed_at = time.time()
+        self.scope_single_waiting = True
         self.scope_debug_running = True
+        self.update_pyrpl_scope_settings()
         self._sync_view_run_buttons()
-        self._update_scope_debug_plot()
+        self.status_bar.setText(
+            "Single capture armed; waiting for the selected trigger"
+        )
 
     def _update_xy_plot(self) -> None:
         if not (self.ch1_check.isChecked() and self.ch2_check.isChecked()):
@@ -3399,8 +3610,11 @@ class DiamondLevMainWindow(QMainWindow):
     def update_pyrpl_scope_settings(self) -> None:
         settings = {
             "trigger_source": str(self.scope_trigger_box.currentData()),
+            "trigger_mode": self.scope_trigger_mode_box.currentText().lower(),
             "trigger_level_v": float(self.scope_trigger_level_box.value()) / 1000.0,
             "average": self.scope_average_check.isChecked(),
+            "pretrigger": 0.50,
+            "timeout_ms": 1000,
         }
         if self.worker is not None:
             self.acquisition_scope_settings_requested.emit(settings)

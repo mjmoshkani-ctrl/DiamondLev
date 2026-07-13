@@ -128,6 +128,9 @@ class AcquisitionWorker(QObject):
                             hysteresis_v=self.settings.scope_hysteresis_v,
                             trigger_delay_s=self.settings.scope_trigger_delay_s,
                             average=self.settings.scope_average,
+                            trigger_mode=self.settings.scope_trigger_mode,
+                            pretrigger=self.settings.scope_pretrigger,
+                            timeout_ms=self.settings.scope_trigger_timeout_ms,
                         )
                     ch1, ch2 = self.rp.read_fast(
                         decimation=self.settings.decimation,

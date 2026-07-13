@@ -2,6 +2,25 @@
 
 DiamondLev-native board server.
 
+## Safe Repeatable Deployment
+
+Keep the GUI and Python package on the Windows computer. Only the native server
+is installed on Red Pitaya. From PowerShell in the project directory run:
+
+```powershell
+.\redpitaya_server\deploy_safe.ps1 -RedPitaya 169.254.101.38
+```
+
+The deployer builds in `/root/diamondlev-staging`, installs versioned releases
+under `/opt/diamondlev/releases`, and exposes only the verified release through
+`/opt/diamondlev/current`. The single service is
+`diamondlev-server.service`. If the new server does not answer `PING` locally,
+the installer restores the previous release and service file automatically.
+
+This deployment does not modify `/opt/redpitaya`, Red Pitaya web applications,
+stock services, or network configuration. Do not upload the GUI to Red Pitaya
+and do not let the GUI start servers over SSH.
+
 Current commands:
 
 - `PING` -> `PONG`

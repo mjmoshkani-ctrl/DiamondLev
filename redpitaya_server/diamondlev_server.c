@@ -435,19 +435,46 @@ static int acquire_triggered_scope(
         usleep(1000);
     }
 
+    uint32_t trigger_ptr = 0u;
+    rc = rp_AcqGetWritePointerAtTrig(&trigger_ptr);
+    if (rc != RP_OK) {
+        rp_AcqStop();
+        snprintf(error, error_size,
+                 "rp_AcqGetWritePointerAtTrig failed rc=%d", rc);
+        return -1;
+    }
+    trigger_ptr %= DLV_SCOPE_LEN;
+
     rp_AcqStop();
 
-    uint32_t trigger_ptr = scope_read(SCOPE_REG_WRITE_PTR_TRIG) % DLV_SCOPE_LEN;
     uint32_t pretrigger_samples =
         (uint32_t)((double)length * (double)pretrigger_fraction);
     if (pretrigger_samples >= length) pretrigger_samples = length - 1u;
     uint32_t first =
         (trigger_ptr + DLV_SCOPE_LEN - pretrigger_samples) % DLV_SCOPE_LEN;
 
-    for (uint32_t i = 0; i < length; ++i) {
-        uint32_t src = (first + i) % DLV_SCOPE_LEN;
-        if (channels & 0x1u) ch1[i] = scope_read_sample_v(SCOPE_BUF_CH1, src);
-        if (channels & 0x2u) ch2[i] = scope_read_sample_v(SCOPE_BUF_CH2, src);
+    /* Let librp handle circular-buffer wrap and ADC conversion.  Reading the
+     * mapped FPGA buffer directly here previously returned frames with the
+     * trigger edge displaced to the end (or split at the wrap boundary). */
+    if (channels & 0x1u) {
+        uint32_t read_size = length;
+        rc = rp_AcqGetDataV(RP_CH_1, first, &read_size, ch1);
+        if (rc != RP_OK || read_size != length) {
+            snprintf(error, error_size,
+                     "rp_AcqGetDataV IN1 failed rc=%d samples=%u/%u",
+                     rc, read_size, length);
+            return -1;
+        }
+    }
+    if (channels & 0x2u) {
+        uint32_t read_size = length;
+        rc = rp_AcqGetDataV(RP_CH_2, first, &read_size, ch2);
+        if (rc != RP_OK || read_size != length) {
+            snprintf(error, error_size,
+                     "rp_AcqGetDataV IN2 failed rc=%d samples=%u/%u",
+                     rc, read_size, length);
+            return -1;
+        }
     }
 
     LOG(
