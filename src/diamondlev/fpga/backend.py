@@ -187,6 +187,32 @@ class NativeFpgaBackend:
             channels=channels,
         )
 
+    def read_live_fft(
+        self,
+        length: int = 16_384,
+        read_ch1: bool = True,
+        read_ch2: bool = True,
+        window: str = "hann",
+    ) -> tuple[
+        NDArray[np.float64],
+        NDArray[np.float64],
+        NDArray[np.float64],
+    ]:
+        channels = (1 if read_ch1 else 0) | (2 if read_ch2 else 0)
+        if channels == 0:
+            empty = np.array([], dtype=np.float64)
+            return empty, empty, empty
+        try:
+            return self.client.read_fft(
+                length=length,
+                channels=channels,
+                window=window,
+            )
+        except Exception as exc:
+            raise NativeFpgaError(
+                f"Native live FFT read failed: {exc}"
+            ) from exc
+
     def read_slow(self, channel: int = 0) -> float:
         try:
             return self.client.get_ain(channel)

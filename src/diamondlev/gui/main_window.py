@@ -729,6 +729,13 @@ class SpectrumProcessingWorker(QObject):
 
 
 class LiveSpectrumWorker(QObject):
+    """Board-side live FFT using the already-connected acquisition backend.
+
+    The native protocol client owns an RLock, so READ_STREAM and READ_FFT are
+    serialized on one TCP connection instead of opening another persistent
+    socket to the Red Pitaya.
+    """
+
     result_ready = pyqtSignal(object)
     error = pyqtSignal(str)
 
@@ -738,160 +745,67 @@ class LiveSpectrumWorker(QObject):
         self.fmax = 200.0
         self.window = "hann"
         self.last_update_s = 0.0
-
-        self.buffer_duration_s = 2.0
-        self.ch1_buffer: deque[np.ndarray] = deque()
-        self.ch2_buffer: deque[np.ndarray] = deque()
-        self.buffer_samples = 0
-        self.latest_fs = np.nan
-        self._last_packet_timestamp: float | None = None
-        self._first_packet = True
+        self.fft_length = 16_384
 
     @pyqtSlot(object)
     def process_frame(self, packet: object) -> None:
+        now = time.monotonic()
+        if now - self.last_update_s < LIVE_FFT_UPDATE_INTERVAL_S:
+            return
+        self.last_update_s = now
+
         try:
             data = dict(packet)
-            fs = float(data.get("fs", np.nan))
-            timestamp = float(data.get("timestamp", time.time()))
-            if not np.isfinite(fs) or fs <= 0:
-                return
-
-            ch1 = np.asarray(
-                data.get("ch1", np.array([], dtype=float)), dtype=float
-            )
-            ch2 = np.asarray(
-                data.get("ch2", np.array([], dtype=float)), dtype=float
-            )
-            frame_length = max(ch1.size, ch2.size)
-            if frame_length <= 0:
-                return
-
-            if not np.isfinite(self.latest_fs) or not np.isclose(
-                fs, self.latest_fs, rtol=0, atol=1e-9
+            backend = data.get("backend")
+            if (
+                not isinstance(backend, NativeFpgaBackend)
+                or not backend.is_connected
             ):
-                self._reset(fs)
-
-            new_count = self._new_sample_count(
-                timestamp=timestamp,
-                fs=fs,
-                frame_length=frame_length,
-            )
-            if new_count <= 0:
                 return
-
-            if ch1.size:
-                self.ch1_buffer.append(
-                    ch1[-min(new_count, ch1.size):].copy()
-                )
-            if ch2.size:
-                self.ch2_buffer.append(
-                    ch2[-min(new_count, ch2.size):].copy()
-                )
-            self.buffer_samples += new_count
-            self._trim(fs)
-
-            now = time.monotonic()
-            if now - self.last_update_s < LIVE_FFT_UPDATE_INTERVAL_S:
-                return
-            self.last_update_s = now
 
             t0 = time.perf_counter()
+            f, amp1, amp2 = backend.read_live_fft(
+                length=self.fft_length,
+                read_ch1=True,
+                read_ch2=True,
+                window=self.window,
+            )
+
+            df_hz = (
+                float(np.median(np.diff(f)))
+                if f.size > 1
+                else np.nan
+            )
             result = {
                 "f1": np.array([], dtype=float),
                 "y1": np.array([], dtype=float),
                 "f2": np.array([], dtype=float),
                 "y2": np.array([], dtype=float),
-                "fft_df_hz": np.nan,
-                "buffer_duration_s": self.buffer_duration_s,
+                "fft_df_hz": df_hz,
+                "buffer_duration_s": (
+                    1.0 / df_hz
+                    if np.isfinite(df_hz) and df_hz > 0
+                    else np.nan
+                ),
+                "source": "Red Pitaya ARM FFT | ADC IN1 + IN2",
             }
 
-            ch1_record = self._record(self.ch1_buffer)
-            ch2_record = self._record(self.ch2_buffer)
-            n = max(ch1_record.size, ch2_record.size)
-            if n > 8:
-                result["fft_df_hz"] = fs / n
-
-            if ch1_record.size > 8:
-                f, amp = compute_fft(ch1_record, fs, window=self.window)
-                result["f1"], result["y1"] = self._plot_arrays(f, amp)
-
-            if ch2_record.size > 8:
-                f, amp = compute_fft(ch2_record, fs, window=self.window)
-                result["f2"], result["y2"] = self._plot_arrays(f, amp)
+            if amp1.size:
+                result["f1"], result["y1"] = self._plot_arrays(f, amp1)
+            if amp2.size:
+                result["f2"], result["y2"] = self._plot_arrays(f, amp2)
 
             logger.debug(
-                "live fft time %.3f ms samples=%s df=%.5g Hz",
+                "board live fft shared-connection time %.3f ms bins=%s "
+                "df=%.5g Hz",
                 (time.perf_counter() - t0) * 1000.0,
-                n,
-                result["fft_df_hz"],
+                f.size,
+                df_hz,
             )
             self.result_ready.emit(result)
         except Exception as exc:
-            self.error.emit(f"Live spectrum error: {exc}")
-            logger.exception("live spectrum worker failed")
-
-    def _reset(self, fs: float) -> None:
-        self.ch1_buffer.clear()
-        self.ch2_buffer.clear()
-        self.buffer_samples = 0
-        self.latest_fs = fs
-        self._last_packet_timestamp = None
-        self._first_packet = True
-
-    def _new_sample_count(
-        self,
-        timestamp: float,
-        fs: float,
-        frame_length: int,
-    ) -> int:
-        if self._first_packet or self._last_packet_timestamp is None:
-            self._first_packet = False
-            self._last_packet_timestamp = timestamp
-            return frame_length
-
-        dt = timestamp - self._last_packet_timestamp
-        self._last_packet_timestamp = timestamp
-        if not np.isfinite(dt) or dt <= 0:
-            return 0
-
-        return min(frame_length, max(1, int(round(dt * fs))))
-
-    def _trim(self, fs: float) -> None:
-        target = min(
-            MAX_LIVE_FFT_SAMPLES,
-            max(16, int(round(self.buffer_duration_s * fs))),
-        )
-
-        while self.buffer_samples > target:
-            excess = self.buffer_samples - target
-
-            first1 = self.ch1_buffer[0] if self.ch1_buffer else None
-            first2 = self.ch2_buffer[0] if self.ch2_buffer else None
-            first_length = max(
-                first1.size if first1 is not None else 0,
-                first2.size if first2 is not None else 0,
-            )
-
-            if first_length <= excess:
-                if self.ch1_buffer:
-                    self.ch1_buffer.popleft()
-                if self.ch2_buffer:
-                    self.ch2_buffer.popleft()
-                self.buffer_samples -= first_length
-                continue
-
-            keep_from = excess
-            if self.ch1_buffer:
-                self.ch1_buffer[0] = self.ch1_buffer[0][keep_from:]
-            if self.ch2_buffer:
-                self.ch2_buffer[0] = self.ch2_buffer[0][keep_from:]
-            self.buffer_samples -= excess
-
-    @staticmethod
-    def _record(chunks: deque[np.ndarray]) -> np.ndarray:
-        if not chunks:
-            return np.array([], dtype=float)
-        return np.concatenate(list(chunks))
+            self.error.emit(f"Board live spectrum error: {exc}")
+            logger.exception("board live spectrum worker failed")
 
     def _plot_arrays(
         self,
@@ -912,7 +826,6 @@ class LiveSpectrumWorker(QObject):
                 rows = np.arange(y_blocks.shape[0])
                 f_plot = f_blocks[rows, indices]
                 y_plot = y_blocks[rows, indices]
-
         return f_plot, y_plot
 
 
@@ -1057,6 +970,14 @@ class DiamondLevMainWindow(QMainWindow):
         self.scope_single_waiting = False
         self.scope_single_armed_at = 0.0
         self._last_scope_plot_monotonic = 0.0
+        self._scope_last_triggered = False
+
+        # The Red Pitaya service starts after a deliberate boot delay.  The GUI
+        # may launch first, so retry native connection without blocking the UI.
+        self._auto_connect_enabled = True
+        self._auto_connect_attempt = 0
+        self._auto_connect_max_attempts = 12
+        self._auto_connect_retry_ms = 2000
 
         self.logging = False
         self.acquisition_interval_ms = 50
@@ -1114,6 +1035,8 @@ class DiamondLevMainWindow(QMainWindow):
         self.watchdog_timer.setInterval(1000)
         self.watchdog_timer.timeout.connect(self._check_acquisition_watchdog)
         self.watchdog_timer.start()
+
+        QTimer.singleShot(750, self._begin_auto_connect)
 
     def _setup_background_workers(self) -> None:
         self.spectrum_worker = SpectrumProcessingWorker()
@@ -2460,7 +2383,28 @@ class DiamondLevMainWindow(QMainWindow):
             """
         )
 
+    def _begin_auto_connect(self) -> None:
+        if not self._auto_connect_enabled:
+            return
+        if self.rp is not None and self.rp.is_connected:
+            return
+        self._auto_connect_attempt = 0
+        self.status_bar.setText("Auto-connecting to native Red Pitaya server...")
+        self.connect_rp()
+
+    def _retry_auto_connect(self) -> None:
+        if not self._auto_connect_enabled:
+            return
+        if self.rp is not None and self.rp.is_connected:
+            return
+        if self.startup_thread is not None:
+            QTimer.singleShot(250, self._retry_auto_connect)
+            return
+        self.connect_rp()
+
     def connect_rp(self) -> None:
+        # Clicking Connect manually also re-enables automatic recovery.
+        self._auto_connect_enabled = True
         host = self.ip_box.text().strip()
         if self.startup_thread is not None:
             return
@@ -2500,11 +2444,29 @@ class DiamondLevMainWindow(QMainWindow):
     def _finish_redpitaya_startup(self, ok: bool, message: str, rp_obj: object) -> None:
         self.connect_btn.setEnabled(True)
         if not ok:
-            self.status_bar.setText(f"{message} | Laser OFF")
+            self._auto_connect_attempt += 1
             self.system_label.setText("Connection fault\nv0.1")
             self._sync_indicators(scpi_state="Offline")
+
+            if (
+                self._auto_connect_enabled
+                and self._auto_connect_attempt < self._auto_connect_max_attempts
+            ):
+                self.status_bar.setText(
+                    f"{message} | retry "
+                    f"{self._auto_connect_attempt + 1}/"
+                    f"{self._auto_connect_max_attempts} in "
+                    f"{self._auto_connect_retry_ms / 1000:.1f} s"
+                )
+                QTimer.singleShot(
+                    self._auto_connect_retry_ms,
+                    self._retry_auto_connect,
+                )
+            else:
+                self.status_bar.setText(f"{message} | Laser OFF")
             return
 
+        self._auto_connect_attempt = 0
         self.rp = rp_obj if isinstance(rp_obj, NativeFpgaBackend) else None
         self.laser_on = False
         self.status_bar.setText(f"{message} | Laser OFF")
@@ -2541,6 +2503,8 @@ class DiamondLevMainWindow(QMainWindow):
         self.ssh_timeout_s = float(ssh.get("timeout_s", self.ssh_timeout_s))
 
     def disconnect_rp(self) -> None:
+        self._auto_connect_enabled = False
+        self._auto_connect_attempt = 0
         self.stop_acquisition()
         self.stop_slow_monitor()
         if self.rp:
@@ -2917,7 +2881,9 @@ class DiamondLevMainWindow(QMainWindow):
             self.spectrum_frame_requested.emit(packet)
         active_tab = self._active_tab_name()
         if active_tab == "Spectrum" and self.live_fft_check.isChecked():
-            self.live_spectrum_frame_requested.emit(packet)
+            live_fft_packet = dict(packet)
+            live_fft_packet["backend"] = self.rp
+            self.live_spectrum_frame_requested.emit(live_fft_packet)
         plot_t0 = time.perf_counter()
         self.acquisition_update_count += 1
         if active_tab == "Live" and self.live_view_running:
@@ -2926,14 +2892,21 @@ class DiamondLevMainWindow(QMainWindow):
             self._update_laser_monitor_plot()
         elif active_tab == "Scope" and self.scope_debug_running:
             packet_timestamp = float(packet.get("timestamp", 0.0))
+            trigger_mode = self.scope_trigger_mode_box.currentText().lower()
+            triggered = self._scope_trigger_crossing() is not None
+            self._scope_last_triggered = triggered
+
             if self.scope_single_waiting:
-                if packet_timestamp >= self.scope_single_armed_at:
+                if (
+                    packet_timestamp >= self.scope_single_armed_at
+                    and triggered
+                ):
                     self._update_scope_debug_plot()
                     self.scope_single_waiting = False
                     self.scope_debug_running = False
                     self._sync_view_run_buttons()
                     self.status_bar.setText("Single triggered capture complete")
-            else:
+            elif trigger_mode != "normal" or triggered:
                 plot_now = time.monotonic()
                 if plot_now - self._last_scope_plot_monotonic >= (1.0 / 12.0):
                     self._update_scope_debug_plot()
@@ -3126,6 +3099,48 @@ class DiamondLevMainWindow(QMainWindow):
         ain_values = self._finite_plot_values(data["ain0"])
         self._scale_plot(self.ain0_raw_plot, t, ain_values, minimum_span=0.5)
 
+    def _scope_trigger_crossing(self) -> float | None:
+        """Return the selected trigger crossing in sample coordinates.
+
+        The fractional sample position is linearly interpolated.  This is a
+        display-only trigger reference and does not modify acquisition data.
+        """
+        source = str(self.scope_trigger_box.currentData())
+        if source == "immediately":
+            return None
+
+        values = (
+            np.asarray(self.latest_ch1, dtype=float)
+            if source.startswith("ch1_")
+            else np.asarray(self.latest_ch2, dtype=float)
+        )
+        if values.size < 2:
+            return None
+
+        level = float(self.scope_trigger_level_box.value()) / 1000.0
+        finite = np.isfinite(values[:-1]) & np.isfinite(values[1:])
+        rising = source.endswith("positive_edge")
+        if rising:
+            indices = np.flatnonzero(
+                finite & (values[:-1] < level) & (values[1:] >= level)
+            )
+        else:
+            indices = np.flatnonzero(
+                finite & (values[:-1] > level) & (values[1:] <= level)
+            )
+        if indices.size == 0:
+            return None
+
+        # Prefer the crossing nearest the middle of the acquired record.  This
+        # keeps the displayed trigger reference stable from frame to frame.
+        target = 0.5 * (values.size - 1)
+        index = int(indices[np.argmin(np.abs(indices.astype(float) - target))])
+        y0 = float(values[index])
+        y1 = float(values[index + 1])
+        denominator = y1 - y0
+        fraction = 0.0 if denominator == 0.0 else (level - y0) / denominator
+        return float(index) + max(0.0, min(1.0, float(fraction)))
+
     def _update_scope_debug_plot(self) -> None:
         ch1 = np.asarray(self.latest_ch1, dtype=float)
         ch2 = np.asarray(self.latest_ch2, dtype=float)
@@ -3145,9 +3160,21 @@ class DiamondLevMainWindow(QMainWindow):
             self.ch2_curve.setData([])
             return
 
-        x = np.arange(n, dtype=float) / fs
-        x -= x[n // 2]
-        x += float(self.scope_horizontal_position_box.value()) / 1000.0
+        trigger_crossing = self._scope_trigger_crossing()
+        trigger_source = str(self.scope_trigger_box.currentData())
+        if trigger_source == "immediately":
+            reference_sample = 0.5 * (n - 1)
+            triggered = True
+        elif trigger_crossing is not None:
+            reference_sample = trigger_crossing
+            triggered = True
+        else:
+            reference_sample = 0.5 * (n - 1)
+            triggered = False
+
+        # Trigger alignment is display-only: raw latest_ch1/latest_ch2 remain
+        # untouched for FFT, logging, live view, and all other tabs.
+        x = (np.arange(n, dtype=float) - reference_sample) / fs
 
         y1 = ch1 * 1000.0
         y2 = ch2 * 1000.0
@@ -3183,18 +3210,15 @@ class DiamondLevMainWindow(QMainWindow):
             enabled_scales.append(float(self.scope_ch2_div_box.currentData()))
         volts_div_mv = max(enabled_scales) if enabled_scales else 100.0
         vertical_span = 8.0 * volts_div_mv
-        vertical_center = 0.0
         self.scope_plot.setYRange(
-            vertical_center - vertical_span / 2.0,
-            vertical_center + vertical_span / 2.0,
+            -vertical_span / 2.0,
+            vertical_span / 2.0,
             padding=0,
         )
 
         trigger_level = float(self.scope_trigger_level_box.value())
         self.scope_trigger_line.setValue(trigger_level)
-        self.scope_trigger_line.setVisible(
-            self.scope_trigger_box.currentData() != "immediately"
-        )
+        self.scope_trigger_line.setVisible(trigger_source != "immediately")
 
         m1 = self._scope_measurements(ch1, fs) if show1 and ch1.size else None
         m2 = self._scope_measurements(ch2, fs) if show2 and ch2.size else None
@@ -3212,10 +3236,11 @@ class DiamondLevMainWindow(QMainWindow):
                 f"{m2['rms']*1000:.2f} mVrms | "
                 f"{m2['frequency']:.2f} Hz"
             )
+        trigger_state = "triggered" if triggered else "waiting"
         parts.append(
             f"Trigger: {self.scope_trigger_mode_box.currentText()} / "
             f"{self.scope_trigger_box.currentText()} / "
-            f"{trigger_level:.2f} mV"
+            f"{trigger_level:.2f} mV / {trigger_state}"
         )
         self.scope_measurements_label.setText("   ||   ".join(parts))
 
@@ -3230,25 +3255,45 @@ class DiamondLevMainWindow(QMainWindow):
     def _scope_measurements(values: np.ndarray, fs: float) -> dict[str, float]:
         arr = np.asarray(values, dtype=float)
         arr = arr[np.isfinite(arr)]
-        if arr.size < 4:
-            return {"vpp": np.nan, "rms": np.nan, "mean": np.nan, "frequency": np.nan}
+        if arr.size < 4 or not np.isfinite(fs) or fs <= 0:
+            return {
+                "vpp": np.nan,
+                "rms": np.nan,
+                "mean": np.nan,
+                "frequency": np.nan,
+            }
 
         mean = float(np.mean(arr))
         centered = arr - mean
         vpp = float(np.max(arr) - np.min(arr))
         rms = float(np.sqrt(np.mean(centered * centered)))
 
-        # Robust threshold crossing estimate. It is intentionally lightweight
-        # and used only for display; FFT remains the precision frequency tool.
         threshold = 0.5 * (float(np.max(arr)) + float(np.min(arr)))
-        above = arr >= threshold
-        crossings = np.flatnonzero((~above[:-1]) & above[1:])
+        indices = np.flatnonzero(
+            (arr[:-1] < threshold) & (arr[1:] >= threshold)
+        )
+        crossings: list[float] = []
+        for index in indices:
+            y0 = float(arr[index])
+            y1 = float(arr[index + 1])
+            denominator = y1 - y0
+            if denominator == 0.0:
+                continue
+            fraction = (threshold - y0) / denominator
+            crossings.append(float(index) + float(fraction))
+
         frequency = np.nan
-        if crossings.size >= 2:
-            periods = np.diff(crossings) / fs
-            valid = periods[periods > 0]
-            if valid.size:
-                frequency = float(1.0 / np.median(valid))
+        if len(crossings) >= 2:
+            crossing_array = np.asarray(crossings, dtype=float)
+            cycle_number = np.arange(crossing_array.size, dtype=float)
+            # A linear fit over every available cycle averages crossing noise
+            # and removes the whole-sample period quantisation that produced
+            # readings such as 1017 Hz for a nominal 1000 Hz signal.
+            samples_per_cycle = float(
+                np.polyfit(cycle_number, crossing_array, 1)[0]
+            )
+            if np.isfinite(samples_per_cycle) and samples_per_cycle > 0:
+                frequency = float(fs / samples_per_cycle)
 
         return {
             "vpp": vpp,
@@ -3258,28 +3303,65 @@ class DiamondLevMainWindow(QMainWindow):
         }
 
     def scope_auto_set(self) -> None:
-        values = []
+        channels: list[tuple[str, np.ndarray, SteppedScopeDial, ContinuousScopeDial]] = []
         if self.scope_in1_check.isChecked() and self.latest_ch1.size:
-            values.append(np.asarray(self.latest_ch1, dtype=float))
+            channels.append(
+                (
+                    "ch1_positive_edge",
+                    np.asarray(self.latest_ch1, dtype=float),
+                    self.scope_ch1_div_box,
+                    self.scope_ch1_offset_box,
+                )
+            )
         if self.scope_in2_check.isChecked() and self.latest_ch2.size:
-            values.append(np.asarray(self.latest_ch2, dtype=float))
-        if not values or not np.isfinite(self.latest_fs) or self.latest_fs <= 0:
+            channels.append(
+                (
+                    "ch2_positive_edge",
+                    np.asarray(self.latest_ch2, dtype=float),
+                    self.scope_ch2_div_box,
+                    self.scope_ch2_offset_box,
+                )
+            )
+        fs = float(self.latest_fs)
+        if not channels or not np.isfinite(fs) or fs <= 0:
+            self.status_bar.setText("Auto Set needs a valid scope frame")
             return
 
-        combined = np.concatenate(values)
-        span_mv = max(1.0, float(np.nanmax(combined) - np.nanmin(combined)) * 1000.0)
-        target_mv_div = span_mv / 6.0
-        for box in (self.scope_ch1_div_box, self.scope_ch2_div_box):
-            best = min(
-                range(box.count()),
-                key=lambda i: abs(float(box.itemData(i)) - target_mv_div),
-            )
-            box.setCurrentIndex(best)
+        measurements = [
+            (source, values, div_box, offset_box, self._scope_measurements(values, fs))
+            for source, values, div_box, offset_box in channels
+        ]
+        active = max(
+            measurements,
+            key=lambda item: (
+                item[4]["vpp"] if np.isfinite(item[4]["vpp"]) else -np.inf
+            ),
+        )
 
-        measurement = self._scope_measurements(values[0], float(self.latest_fs))
-        freq = measurement.get("frequency", np.nan)
-        if np.isfinite(freq) and freq > 0:
-            target_time_div = 2.0 / (10.0 * freq)
+        for _source, _values, div_box, offset_box, measurement in measurements:
+            vpp_mv = max(
+                1.0,
+                float(measurement["vpp"]) * 1000.0
+                if np.isfinite(measurement["vpp"])
+                else 1.0,
+            )
+            target_mv_div = vpp_mv / 6.0
+            best = min(
+                range(div_box.count()),
+                key=lambda i: abs(float(div_box.itemData(i)) - target_mv_div),
+            )
+            div_box.setCurrentIndex(best)
+            mean_mv = (
+                float(measurement["mean"]) * 1000.0
+                if np.isfinite(measurement["mean"])
+                else 0.0
+            )
+            offset_box.setValue(-mean_mv)
+
+        source, values, _div_box, _offset_box, measurement = active
+        frequency = float(measurement["frequency"])
+        if np.isfinite(frequency) and frequency > 0:
+            target_time_div = 2.0 / (10.0 * frequency)
             best = min(
                 range(self.scope_time_div_box.count()),
                 key=lambda i: abs(
@@ -3288,9 +3370,32 @@ class DiamondLevMainWindow(QMainWindow):
             )
             self.scope_time_div_box.setCurrentIndex(best)
 
+        finite = values[np.isfinite(values)]
+        if finite.size:
+            trigger_level_v = 0.5 * (
+                float(np.min(finite)) + float(np.max(finite))
+            )
+            self.scope_trigger_level_box.setValue(trigger_level_v * 1000.0)
+
+        trigger_index = self.scope_trigger_box.findData(source)
+        if trigger_index >= 0:
+            self.scope_trigger_box.setCurrentIndex(trigger_index)
+        self.scope_trigger_mode_box.setCurrentText("Auto")
+        self.scope_horizontal_position_box.setValue(0.0)
+        self.update_pyrpl_scope_settings()
         self._update_scope_debug_plot()
+        self.status_bar.setText("Scope Auto Set complete")
 
     def capture_scope_single(self) -> None:
+        if self.scope_trigger_box.currentData() == "immediately":
+            source = (
+                "ch1_positive_edge"
+                if self.scope_in1_check.isChecked()
+                else "ch2_positive_edge"
+            )
+            trigger_index = self.scope_trigger_box.findData(source)
+            if trigger_index >= 0:
+                self.scope_trigger_box.setCurrentIndex(trigger_index)
         self.scope_trigger_mode_box.setCurrentText("Single")
         self.scope_single_armed_at = time.time()
         self.scope_single_waiting = True
@@ -3579,11 +3684,16 @@ class DiamondLevMainWindow(QMainWindow):
         self.fft_resolution_value.setText(
             f"{df:.5g} Hz" if np.isfinite(df) else "---"
         )
-        buffer_duration = float(data.get("buffer_duration_s", 2.0))
-        self.fft_record_value.setText(
-            f"Live rolling buffer: {buffer_duration:g} s"
+        buffer_duration = float(data.get("buffer_duration_s", np.nan))
+        if np.isfinite(buffer_duration):
+            self.fft_record_value.setText(
+                f"Board FFT record: {buffer_duration:.4g} s"
+            )
+        else:
+            self.fft_record_value.setText("Board FFT record")
+        self.peak_label.setText(
+            str(data.get("source", "Red Pitaya ARM live FFT"))
         )
-        self.peak_label.setText("Live FFT preview")
 
     def set_acquisition_interval_ms(self, interval_ms: int) -> None:
         interval_ms = max(1, min(20000, int(interval_ms)))

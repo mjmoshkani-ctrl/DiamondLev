@@ -16,6 +16,7 @@
  *   START_STREAM decimation channels chunk_length
  *   STOP_STREAM
  *   READ_STREAM chunk_length channels
+ *   READ_FFT length channels window
  *   SET_ASG output waveform frequency_hz amplitude_v offset_v phase_deg
  *   STOP_ASG output
  *   SET_DIO pin state
@@ -46,6 +47,10 @@
 #include <sys/socket.h>
 #include <time.h>
 #include <unistd.h>
+
+#include <cmath>
+#include <complex>
+#include <vector>
 
 #include <rp.h>
 
@@ -731,6 +736,159 @@ static int handle_read_stream(int fd, const char *args) {
     return rc;
 }
 
+
+static void fft_radix2(std::vector<std::complex<double>> &values) {
+    const size_t n = values.size();
+    for (size_t i = 1, j = 0; i < n; ++i) {
+        size_t bit = n >> 1;
+        for (; j & bit; bit >>= 1) j ^= bit;
+        j ^= bit;
+        if (i < j) std::swap(values[i], values[j]);
+    }
+
+    for (size_t len = 2; len <= n; len <<= 1) {
+        const double angle = -2.0 * M_PI / (double)len;
+        const std::complex<double> wlen(cos(angle), sin(angle));
+        for (size_t i = 0; i < n; i += len) {
+            std::complex<double> w(1.0, 0.0);
+            for (size_t j = 0; j < len / 2; ++j) {
+                const std::complex<double> u = values[i + j];
+                const std::complex<double> v = values[i + j + len / 2] * w;
+                values[i + j] = u + v;
+                values[i + j + len / 2] = u - v;
+                w *= wlen;
+            }
+        }
+    }
+}
+
+static void compute_live_fft(
+    const float *samples,
+    uint32_t length,
+    const char *window,
+    float *amplitude
+) {
+    std::vector<std::complex<double>> values(length);
+    double mean = 0.0;
+    for (uint32_t i = 0; i < length; ++i) mean += samples[i];
+    mean /= (double)length;
+
+    double coherent_gain_sum = 0.0;
+    const bool use_hann = strcmp(window, "hann") == 0;
+    for (uint32_t i = 0; i < length; ++i) {
+        double weight = 1.0;
+        if (use_hann && length > 1u) {
+            weight = 0.5 - 0.5 * cos(
+                2.0 * M_PI * (double)i / (double)(length - 1u)
+            );
+        }
+        coherent_gain_sum += weight;
+        values[i] = std::complex<double>(
+            ((double)samples[i] - mean) * weight,
+            0.0
+        );
+    }
+
+    fft_radix2(values);
+    const double scale = coherent_gain_sum > 0.0
+        ? 2.0 / coherent_gain_sum
+        : 2.0 / (double)length;
+    const uint32_t bins = length / 2u + 1u;
+    for (uint32_t i = 0; i < bins; ++i) {
+        double value = std::abs(values[i]) * scale;
+        if (i == 0u || (i == length / 2u && (length % 2u) == 0u)) {
+            value *= 0.5;
+        }
+        amplitude[i] = (float)value;
+    }
+}
+
+static int send_fft_frame(
+    int fd,
+    const float *amp1,
+    const float *amp2,
+    uint32_t bins,
+    uint32_t channels,
+    float df_hz
+) {
+    unsigned char header[16];
+    memcpy(header, "DLF1", 4);
+    memcpy(header + 4, &bins, sizeof(uint32_t));
+    memcpy(header + 8, &channels, sizeof(uint32_t));
+    memcpy(header + 12, &df_hz, sizeof(float));
+
+    if (write_all(fd, header, sizeof(header)) < 0) return -1;
+    if ((channels & 0x1u) &&
+        write_all(fd, amp1, sizeof(float) * bins) < 0) return -1;
+    if ((channels & 0x2u) &&
+        write_all(fd, amp2, sizeof(float) * bins) < 0) return -1;
+    return 0;
+}
+
+static int handle_read_fft(int fd, const char *args) {
+    uint32_t length = DLV_SCOPE_LEN;
+    uint32_t channels = 3u;
+    char window[32] = "hann";
+    char error[256];
+
+    if (sscanf(args, "%u %u %31s", &length, &channels, window) != 3) {
+        return write_text(fd, "ERR usage: READ_FFT length channels window\n");
+    }
+
+    channels &= 0x3u;
+    if (channels == 0u) return write_text(fd, "ERR no channels selected\n");
+    if (strcmp(window, "hann") != 0 && strcmp(window, "rectangular") != 0) {
+        return write_text(fd, "ERR READ_FFT window must be hann or rectangular\n");
+    }
+
+    /* Radix-2 FFT and the native scope ring are both bounded at 16384. */
+    if (length < 16u) length = 16u;
+    if (length > DLV_SCOPE_LEN) length = DLV_SCOPE_LEN;
+    uint32_t fft_length = 1u;
+    while ((fft_length << 1u) <= length) fft_length <<= 1u;
+    length = fft_length;
+
+    float *ch1 = (float *)calloc(length, sizeof(float));
+    float *ch2 = (float *)calloc(length, sizeof(float));
+    const uint32_t bins = length / 2u + 1u;
+    float *amp1 = (float *)calloc(bins, sizeof(float));
+    float *amp2 = (float *)calloc(bins, sizeof(float));
+    if (!ch1 || !ch2 || !amp1 || !amp2) {
+        free(ch1); free(ch2); free(amp1); free(amp2);
+        return write_text(fd, "ERR out of memory\n");
+    }
+
+    uint32_t decimation = 0u;
+    pthread_mutex_lock(&g_hw_mutex);
+    int rc = 0;
+    if (!g_stream.running) {
+        snprintf(error, sizeof(error), "READ_FFT requires active stream");
+        rc = -1;
+    } else {
+        decimation = g_stream.decimation;
+        rc = read_stream(length, channels, ch1, ch2, error, sizeof(error));
+        if (rc == 0) {
+            if (channels & 0x1u) compute_live_fft(ch1, length, window, amp1);
+            if (channels & 0x2u) compute_live_fft(ch2, length, window, amp2);
+        }
+    }
+    pthread_mutex_unlock(&g_hw_mutex);
+
+    if (rc != 0) {
+        char message[320];
+        snprintf(message, sizeof(message), "ERR %s\n", error);
+        free(ch1); free(ch2); free(amp1); free(amp2);
+        return write_text(fd, message);
+    }
+
+    const float df_hz = (float)(
+        (DLV_ADC_CLOCK_HZ / (double)decimation) / (double)length
+    );
+    rc = send_fft_frame(fd, amp1, amp2, bins, channels, df_hz);
+    free(ch1); free(ch2); free(amp1); free(amp2);
+    return rc;
+}
+
 static int output_to_channel(const char *output, rp_channel_t *channel) {
     if (strcmp(output, "out1") == 0 || strcmp(output, "OUT1") == 0 || strcmp(output, "asg0") == 0) {
         *channel = RP_CH_1;
@@ -974,6 +1132,8 @@ static void handle_client(int client_fd) {
             if (handle_stop_stream(client_fd) < 0) break;
         } else if (strncmp(line, "READ_STREAM ", 12) == 0) {
             if (handle_read_stream(client_fd, line + 12) < 0) break;
+        } else if (strncmp(line, "READ_FFT ", 9) == 0) {
+            if (handle_read_fft(client_fd, line + 9) < 0) break;
         } else if (strncmp(line, "SET_DIO ", 8) == 0) {
             if (handle_set_dio(client_fd, line + 8) < 0) break;
         } else if (strncmp(line, "GET_DIO ", 8) == 0) {

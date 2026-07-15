@@ -137,6 +137,68 @@ class DiamondLevFpgaClient:
             return np.array([], dtype=np.float64), np.array([], dtype=np.float64)
         return self._read_binary_frame(f"READ_STREAM {int(chunk_length)} {int(channels)}")
 
+    def read_fft(
+        self,
+        length: int = 16_384,
+        channels: int = 3,
+        window: str = "hann",
+    ) -> tuple[
+        NDArray[np.float64],
+        NDArray[np.float64],
+        NDArray[np.float64],
+    ]:
+        channels &= 0x3
+        if channels == 0:
+            empty = np.array([], dtype=np.float64)
+            return empty, empty, empty
+
+        command = f"READ_FFT {int(length)} {int(channels)} {window}"
+        with self._lock:
+            sock = self._require_socket()
+            sock.sendall((command.rstrip() + "\n").encode("ascii"))
+            prefix = self._recv_exact(4)
+            if prefix.startswith(b"ERR "):
+                message = prefix + self._recv_line()
+                raise DiamondLevFpgaProtocolError(
+                    message.decode(errors="replace").strip()
+                )
+            if prefix != b"DLF1":
+                remainder = self._recv_line()
+                text = (prefix + remainder).decode(errors="replace").strip()
+                raise DiamondLevFpgaProtocolError(
+                    f"Unexpected FFT response: {text!r}"
+                )
+
+            rest = self._recv_exact(12)
+            bins, frame_channels, df_hz = struct.unpack("<IIf", rest)
+            if frame_channels & ~0x3:
+                raise DiamondLevFpgaProtocolError(
+                    f"Invalid FFT channel mask: {frame_channels}"
+                )
+
+            channel_count = int(bool(frame_channels & 0x1)) + int(
+                bool(frame_channels & 0x2)
+            )
+            payload = self._recv_exact(int(bins) * channel_count * 4)
+            values = np.frombuffer(payload, dtype="<f4").astype(
+                np.float64, copy=False
+            )
+
+            offset = 0
+            if frame_channels & 0x1:
+                amp1 = values[offset : offset + bins].copy()
+                offset += bins
+            else:
+                amp1 = np.array([], dtype=np.float64)
+
+            if frame_channels & 0x2:
+                amp2 = values[offset : offset + bins].copy()
+            else:
+                amp2 = np.array([], dtype=np.float64)
+
+            frequency = np.arange(int(bins), dtype=np.float64) * float(df_hz)
+            return frequency, amp1, amp2
+
     def set_dio(self, pin: str, state: bool) -> str:
         return self.query_text(f"SET_DIO {pin} {1 if state else 0}")
 
