@@ -1017,30 +1017,14 @@ int main(int argc, char **argv) {
     signal(SIGINT, handle_signal);
     signal(SIGTERM, handle_signal);
 
-    if (rp_Init() != RP_OK) {
-        fprintf(stderr, "rp_Init failed\n");
-        return 1;
-    }
-
-    /* Put both generator outputs in a known safe state at server startup. */
-    rp_GenReset();
-    rp_GenOutDisable(RP_CH_1);
-    rp_GenOutDisable(RP_CH_2);
-    rp_DpinSetDirection(RP_DIO1_P, RP_OUT);
-    rp_DpinSetState(RP_DIO1_P, RP_LOW);
-
-    char error[256];
-    if (init_scope_mmap(error, sizeof(error)) != 0) {
-        fprintf(stderr, "%s\n", error);
-        rp_Release();
-        return 1;
-    }
-
+    /*
+     * Boot-safe startup:
+     * reserve TCP port 2222 before initializing FPGA hardware.
+     * Avoid broad rp_GenReset() during service startup.
+     */
     int server_fd = socket(AF_INET, SOCK_STREAM, 0);
     if (server_fd < 0) {
         perror("socket");
-        release_scope_mmap();
-        rp_Release();
         return 1;
     }
     g_server_fd = server_fd;
@@ -1057,14 +1041,34 @@ int main(int argc, char **argv) {
     if (bind(server_fd, (struct sockaddr *)&address, sizeof(address)) < 0) {
         perror("bind");
         close(server_fd);
-        release_scope_mmap();
-        rp_Release();
+        g_server_fd = -1;
         return 1;
     }
     if (listen(server_fd, 8) < 0) {
         perror("listen");
         close(server_fd);
-        release_scope_mmap();
+        g_server_fd = -1;
+        return 1;
+    }
+
+    if (rp_Init() != RP_OK) {
+        fprintf(stderr, "rp_Init failed\n");
+        close(server_fd);
+        g_server_fd = -1;
+        return 1;
+    }
+
+    /* Explicit startup safety without resetting the whole generator subsystem. */
+    rp_GenOutDisable(RP_CH_1);
+    rp_GenOutDisable(RP_CH_2);
+    rp_DpinSetDirection(RP_DIO1_P, RP_OUT);
+    rp_DpinSetState(RP_DIO1_P, RP_LOW);
+
+    char error[256];
+    if (init_scope_mmap(error, sizeof(error)) != 0) {
+        fprintf(stderr, "%s\n", error);
+        close(server_fd);
+        g_server_fd = -1;
         rp_Release();
         return 1;
     }

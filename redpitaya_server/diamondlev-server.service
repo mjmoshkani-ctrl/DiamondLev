@@ -1,13 +1,20 @@
 [Unit]
-Description=DiamondLev native Red Pitaya server
-After=network.target
+Description=DiamondLev Red Pitaya Native Server
+After=network-online.target redpitaya_nginx.service
+Wants=network-online.target
+Requires=redpitaya_nginx.service
 
 [Service]
 Type=simple
 Environment=LD_LIBRARY_PATH=/opt/redpitaya/lib
-ExecStart=/opt/diamondlev/current/diamondlev_server 2222
+ExecStartPre=/bin/sleep 15
+ExecStart=/opt/diamondlev/redpitaya_server/diamondlev_server 2222
 Restart=on-failure
-RestartSec=2
+RestartSec=5
+StartLimitIntervalSec=60
+StartLimitBurst=3
+User=root
+WorkingDirectory=/opt/diamondlev/redpitaya_server
 
 [Install]
 WantedBy=multi-user.target
