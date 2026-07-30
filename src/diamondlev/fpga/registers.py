@@ -1,7 +1,9 @@
 from __future__ import annotations
 
 ADC_CLOCK_HZ = 125_000_000.0
-DEFAULT_MONITOR_PORT = 2222
+# The isolated development server currently runs on 2223. The protected
+# production project and its service continue to use 2222.
+DEFAULT_MONITOR_PORT = 2223
 SCOPE_DATA_LENGTH = 2**14
 
 SCOPE_BASE = 0x4010_0000

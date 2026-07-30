@@ -1,8 +1,10 @@
 from __future__ import annotations
 
 import logging
+import os
 import socket
 import struct
+import time
 from threading import RLock
 
 import numpy as np
@@ -14,6 +16,11 @@ logger = logging.getLogger("diamondlev")
 
 DLV_MAGIC = b"DLV1"
 DLV_HEADER = struct.Struct("<4sII")
+LOCKIN_FRAME = struct.Struct("<4sdddddd")
+LOCKIN_FRAME_V2 = struct.Struct("<4sdddddddQI")
+DEFAULT_BIND_BY_HOST = {
+    "169.254.101.38": "169.254.107.17",
+}
 
 
 class DiamondLevFpgaProtocolError(RuntimeError):
@@ -32,10 +39,13 @@ class DiamondLevFpgaClient:
         host: str,
         port: int = DEFAULT_MONITOR_PORT,
         timeout_s: float = 1.0,
+        bind_host: str | None = None,
     ) -> None:
         self.host = host
         self.port = port
         self.timeout_s = timeout_s
+        configured_bind = bind_host or os.environ.get("DIAMONDLEV_BIND_HOST")
+        self.bind_host = configured_bind or DEFAULT_BIND_BY_HOST.get(host)
         self.sock: socket.socket | None = None
         self._lock = RLock()
 
@@ -46,8 +56,29 @@ class DiamondLevFpgaClient:
     def connect(self) -> None:
         with self._lock:
             self.close()
-            self.sock = socket.create_connection((self.host, self.port), timeout=self.timeout_s)
-            self.sock.settimeout(self.timeout_s)
+            source_address = (self.bind_host, 0) if self.bind_host else None
+            last_error: OSError | None = None
+            for attempt in range(3):
+                try:
+                    sock = socket.create_connection(
+                        (self.host, self.port),
+                        timeout=max(1.0, self.timeout_s),
+                        source_address=source_address,
+                    )
+                    sock.settimeout(self.timeout_s)
+                    sock.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
+                    self.sock = sock
+                    break
+                except OSError as exc:
+                    last_error = exc
+                    if attempt < 2:
+                        time.sleep(0.15 * (attempt + 1))
+            if self.sock is None:
+                bind_detail = self.bind_host or "automatic route"
+                raise TimeoutError(
+                    f"could not connect to {self.host}:{self.port} via "
+                    f"{bind_detail} after 3 attempts: {last_error}"
+                ) from last_error
             logger.info("diamondlev fpga server connected host=%s port=%s", self.host, self.port)
 
     def close(self) -> None:
@@ -198,6 +229,73 @@ class DiamondLevFpgaClient:
 
             frequency = np.arange(int(bins), dtype=np.float64) * float(df_hz)
             return frequency, amp1, amp2
+
+    def read_lockin(
+        self,
+        input_channel: int = 1,
+        frequency_hz: float = 1_000.0,
+        bandwidth_hz: float = 100.0,
+        phase_deg: float = 0.0,
+        gain: float = 1.0,
+        reference_source: str = "internal",
+        integration_cycles: float = 10.0,
+    ) -> dict[str, float]:
+        """Read one I/Q result from the board-side lock-in interface."""
+        command = (
+            f"READ_LOCKIN {int(input_channel)} {float(frequency_hz):.12g} "
+            f"{float(bandwidth_hz):.12g} {float(phase_deg):.12g} "
+            f"{float(gain):.12g} {str(reference_source).lower()} "
+            f"{float(integration_cycles):.12g}"
+        )
+        with self._lock:
+            sock = self._require_socket()
+            sock.sendall((command + "\n").encode("ascii"))
+            prefix = self._recv_exact(4)
+            if prefix.startswith(b"ERR "):
+                message = prefix + self._recv_line()
+                raise DiamondLevFpgaProtocolError(
+                    message.decode(errors="replace").strip()
+                )
+            if prefix not in (b"DLI1", b"DLI2"):
+                remainder = self._recv_line()
+                text = (prefix + remainder).decode(errors="replace").strip()
+                raise DiamondLevFpgaProtocolError(
+                    f"Unexpected lock-in response: {text!r}"
+                )
+            if prefix == b"DLI2":
+                rest = self._recv_exact(LOCKIN_FRAME_V2.size - 4)
+                (
+                    _magic,
+                    x,
+                    y,
+                    r_value,
+                    measured_phase,
+                    sample_rate,
+                    duration,
+                    reference_frequency,
+                    end_sample_index,
+                    timing_flags,
+                ) = LOCKIN_FRAME_V2.unpack(prefix + rest)
+            else:
+                rest = self._recv_exact(LOCKIN_FRAME.size - 4)
+                _magic, x, y, r_value, measured_phase, sample_rate, duration = (
+                    LOCKIN_FRAME.unpack(prefix + rest)
+                )
+                reference_frequency = float(frequency_hz)
+                end_sample_index = 0
+                timing_flags = 0
+            return {
+                "x": x,
+                "y": y,
+                "r": r_value,
+                "phase_deg": measured_phase,
+                "sample_rate_hz": sample_rate,
+                "duration_s": duration,
+                "reference_frequency_hz": reference_frequency,
+                "end_sample_index": int(end_sample_index),
+                "fpga_sample_timed": bool(timing_flags & 0x1),
+                "asg_coherent": bool(timing_flags & 0x2),
+            }
 
     def set_dio(self, pin: str, state: bool) -> str:
         return self.query_text(f"SET_DIO {pin} {1 if state else 0}")

@@ -267,6 +267,32 @@ class NativeFpgaBackend:
     def configure_iq(self, *args: object, **kwargs: object) -> None:
         raise NotImplementedError("Native IQ support is planned for diamondlev.fpga")
 
+    def read_lockin(
+        self,
+        input_signal: str = "in1",
+        frequency_hz: float = 1_000.0,
+        bandwidth_hz: float = 100.0,
+        phase_deg: float = 0.0,
+        gain: float = 1.0,
+        reference_source: str = "internal",
+        integration_cycles: float = 10.0,
+    ) -> dict[str, float]:
+        input_name = str(input_signal).lower()
+        if input_name not in ("in1", "in2"):
+            raise NativeFpgaError(f"Unsupported lock-in input: {input_signal}")
+        try:
+            return self.client.read_lockin(
+                input_channel=1 if input_name == "in1" else 2,
+                frequency_hz=frequency_hz,
+                bandwidth_hz=bandwidth_hz,
+                phase_deg=phase_deg,
+                gain=gain,
+                reference_source=reference_source,
+                integration_cycles=integration_cycles,
+            )
+        except Exception as exc:
+            raise NativeFpgaError(f"Native lock-in read failed: {exc}") from exc
+
     def configure_pid(self, *args: object, **kwargs: object) -> None:
         raise NotImplementedError("Native PID support is planned for diamondlev.fpga")
 

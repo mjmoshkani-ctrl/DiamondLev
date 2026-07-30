@@ -17,6 +17,7 @@
  *   STOP_STREAM
  *   READ_STREAM chunk_length channels
  *   READ_FFT length channels window
+ *   READ_LOCKIN input frequency_hz bandwidth_hz phase_deg gain [reference] [cycles]
  *   SET_ASG output waveform frequency_hz amplitude_v offset_v phase_deg
  *   STOP_ASG output
  *   SET_DIO pin state
@@ -48,6 +49,7 @@
 #include <time.h>
 #include <unistd.h>
 
+#include <algorithm>
 #include <cmath>
 #include <complex>
 #include <vector>
@@ -95,9 +97,68 @@ typedef struct {
     uint32_t decimation;
     uint32_t channels;
     uint32_t chunk_length;
+    uint32_t last_write_ptr;
+    uint64_t sample_counter;
+    struct timespec last_pointer_time;
+    int timing_valid;
 } stream_state_t;
 
-static stream_state_t g_stream = {0, 64, 3, 2048};
+typedef struct {
+    int running;
+    double frequency_hz;
+    double phase_deg;
+    uint64_t start_sample;
+    int sample_origin_valid;
+} asg_state_t;
+
+static stream_state_t g_stream = {0, 64, 3, 2048, 0, 0, {0, 0}, 0};
+static asg_state_t g_asg[2] = {
+    {0, 0.0, 0.0, 0, 0},
+    {0, 0.0, 0.0, 0, 0},
+};
+
+static double timespec_seconds(const struct timespec *value) {
+    return (double)value->tv_sec + (double)value->tv_nsec * 1e-9;
+}
+
+/* Extend the 14-bit FPGA scope write pointer into a continuous decimated
+ * sample count. CLOCK_MONOTONIC is used only to resolve how many complete
+ * buffer wraps occurred; phase is calculated from the FPGA sample count.
+ * Consequently host/FPGA clock drift cannot accumulate as lock-in phase. */
+static uint64_t update_stream_sample_counter(uint32_t write_ptr) {
+    struct timespec now;
+    clock_gettime(CLOCK_MONOTONIC, &now);
+    write_ptr %= DLV_SCOPE_LEN;
+
+    if (!g_stream.timing_valid) {
+        g_stream.last_write_ptr = write_ptr;
+        g_stream.sample_counter = 0u;
+        g_stream.last_pointer_time = now;
+        g_stream.timing_valid = 1;
+        return g_stream.sample_counter;
+    }
+
+    const uint32_t modulo_delta =
+        (write_ptr + DLV_SCOPE_LEN - g_stream.last_write_ptr) % DLV_SCOPE_LEN;
+    const double elapsed_s = std::max(
+        0.0,
+        timespec_seconds(&now) - timespec_seconds(&g_stream.last_pointer_time)
+    );
+    const double sample_rate_hz =
+        DLV_ADC_CLOCK_HZ / (double)g_stream.decimation;
+    const double expected_delta = elapsed_s * sample_rate_hz;
+    long long wraps = llround(
+        (expected_delta - (double)modulo_delta) / (double)DLV_SCOPE_LEN
+    );
+    if (wraps < 0) wraps = 0;
+    const uint64_t delta = (uint64_t)modulo_delta +
+        (uint64_t)wraps * (uint64_t)DLV_SCOPE_LEN;
+
+    g_stream.sample_counter += delta;
+    g_stream.last_write_ptr = write_ptr;
+    g_stream.last_pointer_time = now;
+    return g_stream.sample_counter;
+}
 
 static void handle_signal(int signum) {
     (void)signum;
@@ -588,6 +649,15 @@ static int start_stream(uint32_t decimation, uint32_t channels, uint32_t chunk_l
     g_stream.decimation = decimation;
     g_stream.channels = channels;
     g_stream.chunk_length = chunk_length;
+    g_stream.timing_valid = 0;
+    update_stream_sample_counter(
+        scope_read(SCOPE_REG_WRITE_PTR_CUR) % DLV_SCOPE_LEN
+    );
+    /* A stream restart creates a new sample-counter epoch. Active generators
+     * remain usable as references, but their absolute start phase must be
+     * treated as an unknown constant until they are retriggered. */
+    g_asg[0].sample_origin_valid = 0;
+    g_asg[1].sample_origin_valid = 0;
 
     LOG("START_STREAM direct decimation=%u channels=%u chunk_length=%u", decimation, channels, chunk_length);
     return 0;
@@ -601,11 +671,20 @@ static int stop_stream(char *error, size_t error_size) {
         scope_write(SCOPE_REG_TRIGGER_SOURCE, TRIG_OFF);
     }
     g_stream.running = 0;
+    g_stream.timing_valid = 0;
     LOG("STOP_STREAM");
     return 0;
 }
 
-static int read_stream(uint32_t chunk_length, uint32_t channels, float *ch1, float *ch2, char *error, size_t error_size) {
+static int read_stream(
+    uint32_t chunk_length,
+    uint32_t channels,
+    float *ch1,
+    float *ch2,
+    uint64_t *end_sample_index,
+    char *error,
+    size_t error_size
+) {
     if (init_scope_mmap(error, error_size) != 0) return -1;
     if (!g_stream.running) {
         snprintf(error, error_size, "stream is not running");
@@ -614,6 +693,8 @@ static int read_stream(uint32_t chunk_length, uint32_t channels, float *ch1, flo
 
     chunk_length = clamp_u32(chunk_length, 1u, DLV_SCOPE_MAX_LENGTH);
     uint32_t write_ptr = scope_read(SCOPE_REG_WRITE_PTR_CUR) % DLV_SCOPE_LEN;
+    const uint64_t sample_index = update_stream_sample_counter(write_ptr);
+    if (end_sample_index != NULL) *end_sample_index = sample_index;
     uint32_t first = (write_ptr + 1u + DLV_SCOPE_LEN - chunk_length) % DLV_SCOPE_LEN;
 
     for (uint32_t i = 0; i < chunk_length; ++i) {
@@ -622,9 +703,9 @@ static int read_stream(uint32_t chunk_length, uint32_t channels, float *ch1, flo
         if (channels & 0x2u) ch2[i] = scope_read_sample_v(SCOPE_BUF_CH2, src);
     }
 
-    LOG("READ_STREAM direct write_ptr=%u first=%u chunk_length=%u channels=%u", write_ptr, first, chunk_length, channels);
-    if (channels & 0x1u) log_channel_stats("READ_STREAM IN1", ch1, chunk_length);
-    if (channels & 0x2u) log_channel_stats("READ_STREAM IN2", ch2, chunk_length);
+    /* This path is called several times per second by the scope, FFT and
+     * lock-in workers. Per-frame statistics and stderr flushing previously
+     * consumed a material fraction of the ARM CPU and added timing jitter. */
     return 0;
 }
 
@@ -721,7 +802,9 @@ static int handle_read_stream(int fd, const char *args) {
     }
 
     pthread_mutex_lock(&g_hw_mutex);
-    int rc = read_stream(chunk_length, channels, ch1, ch2, error, sizeof(error));
+    int rc = read_stream(
+        chunk_length, channels, ch1, ch2, NULL, error, sizeof(error)
+    );
     pthread_mutex_unlock(&g_hw_mutex);
 
     if (rc != 0) {
@@ -866,7 +949,9 @@ static int handle_read_fft(int fd, const char *args) {
         rc = -1;
     } else {
         decimation = g_stream.decimation;
-        rc = read_stream(length, channels, ch1, ch2, error, sizeof(error));
+            rc = read_stream(
+                length, channels, ch1, ch2, NULL, error, sizeof(error)
+            );
         if (rc == 0) {
             if (channels & 0x1u) compute_live_fft(ch1, length, window, amp1);
             if (channels & 0x2u) compute_live_fft(ch2, length, window, amp2);
@@ -887,6 +972,208 @@ static int handle_read_fft(int fd, const char *args) {
     rc = send_fft_frame(fd, amp1, amp2, bins, channels, df_hz);
     free(ch1); free(ch2); free(amp1); free(amp2);
     return rc;
+}
+
+static int send_lockin_frame(
+    int fd,
+    double x,
+    double y,
+    double magnitude,
+    double phase_deg,
+    double sample_rate_hz,
+    double duration_s,
+    double reference_frequency_hz,
+    uint64_t end_sample_index,
+    uint32_t timing_flags,
+    bool extended_frame
+) {
+    if (!extended_frame) {
+        unsigned char legacy_frame[4u + 6u * sizeof(double)];
+        memcpy(legacy_frame, "DLI1", 4);
+        memcpy(legacy_frame + 4, &x, sizeof(double));
+        memcpy(legacy_frame + 12, &y, sizeof(double));
+        memcpy(legacy_frame + 20, &magnitude, sizeof(double));
+        memcpy(legacy_frame + 28, &phase_deg, sizeof(double));
+        memcpy(legacy_frame + 36, &sample_rate_hz, sizeof(double));
+        memcpy(legacy_frame + 44, &duration_s, sizeof(double));
+        return write_all(fd, legacy_frame, sizeof(legacy_frame));
+    }
+    unsigned char frame[4u + 7u * sizeof(double) + sizeof(uint64_t) + sizeof(uint32_t)];
+    memcpy(frame, "DLI2", 4);
+    memcpy(frame + 4, &x, sizeof(double));
+    memcpy(frame + 12, &y, sizeof(double));
+    memcpy(frame + 20, &magnitude, sizeof(double));
+    memcpy(frame + 28, &phase_deg, sizeof(double));
+    memcpy(frame + 36, &sample_rate_hz, sizeof(double));
+    memcpy(frame + 44, &duration_s, sizeof(double));
+    memcpy(frame + 52, &reference_frequency_hz, sizeof(double));
+    memcpy(frame + 60, &end_sample_index, sizeof(uint64_t));
+    memcpy(frame + 68, &timing_flags, sizeof(uint32_t));
+    return write_all(fd, frame, sizeof(frame));
+}
+
+static int handle_read_lockin(int fd, const char *args) {
+    uint32_t input_channel = 1u;
+    double frequency_hz = 1000.0;
+    double bandwidth_hz = 100.0;
+    double reference_phase_deg = 0.0;
+    double gain = 1.0;
+    char reference_source[32] = "internal";
+    double integration_cycles = 10.0;
+    char error[256];
+
+    const int parsed = sscanf(
+            args,
+            "%u %lf %lf %lf %lf %31s %lf",
+            &input_channel,
+            &frequency_hz,
+            &bandwidth_hz,
+            &reference_phase_deg,
+            &gain,
+            reference_source,
+            &integration_cycles
+        );
+    if (parsed < 5) {
+        return write_text(
+            fd,
+            "ERR usage: READ_LOCKIN input frequency_hz bandwidth_hz phase_deg gain [internal|out1|out2] [cycles]\n"
+        );
+    }
+    if (input_channel != 1u && input_channel != 2u) {
+        return write_text(fd, "ERR lock-in input must be 1 or 2\n");
+    }
+    if (!std::isfinite(frequency_hz) || frequency_hz <= 0.0 ||
+        !std::isfinite(bandwidth_hz) || bandwidth_hz <= 0.0 ||
+        !std::isfinite(reference_phase_deg) || !std::isfinite(gain) ||
+        !std::isfinite(integration_cycles) || integration_cycles < 1.0 ||
+        integration_cycles > 10000.0) {
+        return write_text(fd, "ERR invalid lock-in settings\n");
+    }
+
+    pthread_mutex_lock(&g_hw_mutex);
+    if (!g_stream.running) {
+        pthread_mutex_unlock(&g_hw_mutex);
+        return write_text(fd, "ERR READ_LOCKIN requires active stream\n");
+    }
+
+    const double sample_rate_hz = DLV_ADC_CLOCK_HZ / (double)g_stream.decimation;
+    if (frequency_hz >= sample_rate_hz * 0.5) {
+        pthread_mutex_unlock(&g_hw_mutex);
+        return write_text(fd, "ERR lock-in frequency must be below Nyquist\n");
+    }
+
+    const double integration_s = std::max(
+        integration_cycles / frequency_hz,
+        1.0 / bandwidth_hz
+    );
+    uint32_t length = (uint32_t)llround(integration_s * sample_rate_hz);
+    length = clamp_u32(length, 256u, DLV_SCOPE_LEN);
+    float *ch1 = (float *)calloc(length, sizeof(float));
+    float *ch2 = (float *)calloc(length, sizeof(float));
+    if (!ch1 || !ch2) {
+        free(ch1);
+        free(ch2);
+        pthread_mutex_unlock(&g_hw_mutex);
+        return write_text(fd, "ERR out of memory\n");
+    }
+
+    const uint32_t channels = input_channel == 1u ? 1u : 2u;
+    uint64_t end_sample_index = 0u;
+    int rc = read_stream(
+        length, channels, ch1, ch2, &end_sample_index, error, sizeof(error)
+    );
+
+    double reference_frequency_hz = frequency_hz;
+    double phase_origin_deg = reference_phase_deg;
+    uint64_t reference_origin_sample = 0u;
+    uint32_t timing_flags = 0x1u; /* FPGA scope sample-counter timebase. */
+    int asg_index = -1;
+    if (strcmp(reference_source, "out1") == 0) asg_index = 0;
+    else if (strcmp(reference_source, "out2") == 0) asg_index = 1;
+    if (asg_index >= 0 && g_asg[asg_index].running) {
+        reference_frequency_hz = g_asg[asg_index].frequency_hz;
+        phase_origin_deg += g_asg[asg_index].phase_deg;
+        if (g_asg[asg_index].sample_origin_valid) {
+            reference_origin_sample = g_asg[asg_index].start_sample;
+            timing_flags |= 0x2u; /* Referenced to an active ASG channel. */
+        }
+    }
+    pthread_mutex_unlock(&g_hw_mutex);
+    if (rc != 0) {
+        char message[320];
+        snprintf(message, sizeof(message), "ERR %s\n", error);
+        free(ch1);
+        free(ch2);
+        return write_text(fd, message);
+    }
+    if (end_sample_index + 1u < (uint64_t)length) {
+        free(ch1);
+        free(ch2);
+        return write_text(fd, "ERR lock-in warming up FPGA acquisition buffer\n");
+    }
+
+    const float *samples = input_channel == 1u ? ch1 : ch2;
+    double mean = 0.0;
+    for (uint32_t i = 0; i < length; ++i) mean += (double)samples[i];
+    mean /= (double)length;
+
+    const double phase_step =
+        2.0 * M_PI * reference_frequency_hz / sample_rate_hz;
+    const uint64_t relative_end_sample =
+        end_sample_index >= reference_origin_sample
+            ? end_sample_index - reference_origin_sample
+            : end_sample_index;
+    const double end_phase = fmod(
+        phase_step * (double)relative_end_sample +
+            phase_origin_deg * M_PI / 180.0,
+        2.0 * M_PI
+    );
+    double x = 0.0;
+    double y = 0.0;
+    const double first_angle =
+        end_phase - phase_step * (double)(length - 1u);
+    double reference_cos = cos(first_angle);
+    double reference_sin = sin(first_angle);
+    const double step_cos = cos(phase_step);
+    const double step_sin = sin(phase_step);
+    for (uint32_t i = 0; i < length; ++i) {
+        const double value = (double)samples[i] - mean;
+        x += value * reference_cos;
+        y -= value * reference_sin;
+        const double next_cos =
+            reference_cos * step_cos - reference_sin * step_sin;
+        reference_sin =
+            reference_sin * step_cos + reference_cos * step_sin;
+        reference_cos = next_cos;
+        if ((i & 0x3FFu) == 0x3FFu) {
+            const double norm = hypot(reference_cos, reference_sin);
+            if (norm > 0.0) {
+                reference_cos /= norm;
+                reference_sin /= norm;
+            }
+        }
+    }
+    x *= 2.0 * gain / (double)length;
+    y *= 2.0 * gain / (double)length;
+    const double magnitude = hypot(x, y);
+    const double measured_phase_deg = atan2(y, x) * 180.0 / M_PI;
+    const double duration_s = (double)length / sample_rate_hz;
+    free(ch1);
+    free(ch2);
+
+    return send_lockin_frame(
+        fd,
+        x,
+        y,
+        magnitude,
+        measured_phase_deg,
+        sample_rate_hz,
+        duration_s,
+        reference_frequency_hz,
+        end_sample_index,
+        timing_flags,
+        parsed >= 6
+    );
 }
 
 static int output_to_channel(const char *output, rp_channel_t *channel) {
@@ -950,14 +1237,28 @@ static int handle_set_asg(int fd, const char *args) {
     ok &= (rp_GenFreq(channel, (float)frequency_hz) == RP_OK);
     ok &= (rp_GenAmp(channel, (float)amplitude_v) == RP_OK);
     ok &= (rp_GenOffset(channel, (float)offset_v) == RP_OK);
-    (void)phase_deg;
+    ok &= (rp_GenPhase(channel, (float)phase_deg) == RP_OK);
     ok &= (rp_GenTriggerSource(channel, RP_GEN_TRIG_SRC_INTERNAL) == RP_OK);
     ok &= (rp_GenOutEnable(channel) == RP_OK);
     ok &= (rp_GenTriggerOnly(channel) == RP_OK);
+
+    float actual_frequency_hz = (float)frequency_hz;
+    ok &= (rp_GenGetFreq(channel, &actual_frequency_hz) == RP_OK);
+    const int asg_index = channel == RP_CH_1 ? 0 : 1;
+    g_asg[asg_index].running = ok ? 1 : 0;
+    g_asg[asg_index].frequency_hz = (double)actual_frequency_hz;
+    g_asg[asg_index].phase_deg = phase_deg;
+    g_asg[asg_index].sample_origin_valid = 0;
+    if (ok && g_stream.running && g_scope != NULL) {
+        g_asg[asg_index].start_sample = update_stream_sample_counter(
+            scope_read(SCOPE_REG_WRITE_PTR_CUR) % DLV_SCOPE_LEN
+        );
+        g_asg[asg_index].sample_origin_valid = 1;
+    }
     pthread_mutex_unlock(&g_hw_mutex);
 
     if (!ok) return write_text(fd, "ERR generator configuration failed\n");
-    LOG("SET_ASG output=%s waveform=%s freq=%g amp=%g offset=%g phase=%g", output, waveform, frequency_hz, amplitude_v, offset_v, phase_deg);
+    LOG("SET_ASG output=%s waveform=%s requested_freq=%g actual_freq=%g amp=%g offset=%g phase=%g", output, waveform, frequency_hz, (double)actual_frequency_hz, amplitude_v, offset_v, phase_deg);
     return write_text(fd, "OK SET_ASG\n");
 }
 
@@ -970,6 +1271,7 @@ static int handle_stop_asg(int fd, const char *args) {
     pthread_mutex_lock(&g_hw_mutex);
     rp_GenAmp(channel, 0.0f);
     rp_GenOutDisable(channel);
+    g_asg[channel == RP_CH_1 ? 0 : 1].running = 0;
     pthread_mutex_unlock(&g_hw_mutex);
 
     LOG("STOP_ASG output=%s", output);
@@ -1134,6 +1436,8 @@ static void handle_client(int client_fd) {
             if (handle_read_stream(client_fd, line + 12) < 0) break;
         } else if (strncmp(line, "READ_FFT ", 9) == 0) {
             if (handle_read_fft(client_fd, line + 9) < 0) break;
+        } else if (strncmp(line, "READ_LOCKIN ", 12) == 0) {
+            if (handle_read_lockin(client_fd, line + 12) < 0) break;
         } else if (strncmp(line, "SET_DIO ", 8) == 0) {
             if (handle_set_dio(client_fd, line + 8) < 0) break;
         } else if (strncmp(line, "GET_DIO ", 8) == 0) {

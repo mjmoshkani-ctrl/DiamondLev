@@ -2,9 +2,11 @@ from __future__ import annotations
 
 import csv
 import logging
+import os
 import time
 from collections import deque
 from pathlib import Path
+from threading import Event
 from typing import Any
 
 import numpy as np
@@ -15,6 +17,7 @@ from PyQt6.QtWidgets import (
     QComboBox,
     QDoubleSpinBox,
     QDial,
+    QDialog,
     QFileDialog,
     QFrame,
     QGridLayout,
@@ -37,19 +40,14 @@ from diamondlev.analysis.fft import compute_fft, find_peak
 from diamondlev.fpga import NativeFpgaBackend, NativeFpgaError
 from diamondlev.fpga.registers import DEFAULT_MONITOR_PORT
 from diamondlev.hardware.acquisition import AcquisitionSettings, AcquisitionWorker, SlowMonitorWorker
-from diamondlev.hardware.redpitaya import DEFAULT_HOST, DEFAULT_SCPI_START_COMMAND, RedPitaya
+from diamondlev.gui.lockin_tab import LockInTab
 
 
-SCPI_NOT_RUNNING_MESSAGE = (
-    "Red Pitaya reachable but SCPI server is not running. "
-    "Start redpitaya_scpi on the board."
-)
 LASER_ENABLE_PIN = "DIO1_P"
 MAX_TIME_PLOT_SAMPLES = 20000
 MAX_PHASE_POINTS = 5000
 MAX_FFT_SAMPLES = 262_144
 MAX_LIVE_FFT_SAMPLES = 32_768
-LIVE_FFT_UPDATE_INTERVAL_S = 2.0
 ACQUISITION_STALL_S = 5.0
 MAX_TREND_POINTS = 20000
 MAX_LIVE_ROLLING_POINTS = 50000
@@ -749,13 +747,16 @@ class LiveSpectrumWorker(QObject):
 
     @pyqtSlot(object)
     def process_frame(self, packet: object) -> None:
+        data = dict(packet)
+        update_interval_s = max(
+            0.05, float(data.get("live_fft_interval_s", 0.25))
+        )
         now = time.monotonic()
-        if now - self.last_update_s < LIVE_FFT_UPDATE_INTERVAL_S:
+        if now - self.last_update_s < update_interval_s:
             return
         self.last_update_s = now
 
         try:
-            data = dict(packet)
             backend = data.get("backend")
             if (
                 not isinstance(backend, NativeFpgaBackend)
@@ -764,11 +765,17 @@ class LiveSpectrumWorker(QObject):
                 return
 
             t0 = time.perf_counter()
+            fft_length = int(data.get("live_fft_length", 4096))
+            window = str(data.get("live_fft_window", "hann"))
+            read_ch1 = bool(data.get("live_fft_ch1", True))
+            read_ch2 = bool(data.get("live_fft_ch2", True))
+            if not read_ch1 and not read_ch2:
+                return
             f, amp1, amp2 = backend.read_live_fft(
-                length=self.fft_length,
-                read_ch1=True,
-                read_ch2=True,
-                window=self.window,
+                length=fft_length,
+                read_ch1=read_ch1,
+                read_ch2=read_ch2,
+                window=window,
             )
 
             df_hz = (
@@ -787,7 +794,10 @@ class LiveSpectrumWorker(QObject):
                     if np.isfinite(df_hz) and df_hz > 0
                     else np.nan
                 ),
-                "source": "Red Pitaya ARM FFT | ADC IN1 + IN2",
+                "source": (
+                    f"Red Pitaya ARM FFT | {fft_length} points | "
+                    f"{update_interval_s:.2f} s refresh"
+                ),
             }
 
             if amp1.size:
@@ -848,6 +858,73 @@ class LaserCommandWorker(QObject):
             self.finished.emit(False, state, str(exc), close_after)
 
 
+class LockInAcquisitionWorker(QObject):
+    data_ready = pyqtSignal(object)
+    status = pyqtSignal(str)
+    finished = pyqtSignal()
+
+    def __init__(
+        self,
+        host: str,
+        port: int,
+        settings: dict[str, object],
+        update_s: float = 0.2,
+    ) -> None:
+        super().__init__()
+        self.host = host
+        self.port = int(port)
+        self.settings = settings
+        self.update_s = max(0.05, float(update_s))
+        self._stop_event = Event()
+
+    @pyqtSlot()
+    def run(self) -> None:
+        backend: NativeFpgaBackend | None = None
+        self._stop_event.clear()
+        try:
+            backend = NativeFpgaBackend(
+                host=self.host,
+                port=self.port,
+                timeout_s=3.0,
+            )
+            backend.connect()
+            self.status.emit("Lock-in acquisition running")
+            while not self._stop_event.is_set():
+                started = time.monotonic()
+                try:
+                    measurement = backend.read_lockin(
+                        input_signal=str(self.settings["input_signal"]),
+                        frequency_hz=float(self.settings["frequency_hz"]),
+                        bandwidth_hz=float(self.settings["bandwidth_hz"]),
+                        phase_deg=float(self.settings["phase_deg"]),
+                        gain=float(self.settings["gain"]),
+                        reference_source=str(
+                            self.settings.get("reference_source", "internal")
+                        ),
+                        integration_cycles=float(
+                            self.settings.get("integration_cycles", 10.0)
+                        ),
+                    )
+                    measurement["timestamp"] = time.monotonic()
+                    measurement["output_direct"] = str(
+                        self.settings.get("output_direct", "off")
+                    )
+                    self.data_ready.emit(measurement)
+                except Exception as exc:
+                    self.status.emit(f"Lock-in read error: {exc}")
+
+                remaining = self.update_s - (time.monotonic() - started)
+                if remaining > 0:
+                    self._stop_event.wait(remaining)
+        finally:
+            if backend is not None:
+                backend.close()
+            self.finished.emit()
+
+    def stop(self) -> None:
+        self._stop_event.set()
+
+
 class FpgaControlWorker(QObject):
     finished = pyqtSignal(str, bool, str)
 
@@ -857,7 +934,11 @@ class FpgaControlWorker(QObject):
         kind = str(data.get("kind", "fpga"))
         backend: NativeFpgaBackend | None = None
         try:
-            backend = NativeFpgaBackend(host=str(data["host"]))
+            backend = NativeFpgaBackend(
+                host=str(data["host"]),
+                port=int(data.get("port", DEFAULT_MONITOR_PORT)),
+                timeout_s=3.0,
+            )
             backend.connect()
             if backend.startup_message:
                 logger.info("native fpga startup status: %s", backend.startup_message)
@@ -954,6 +1035,8 @@ class DiamondLevMainWindow(QMainWindow):
         self.pyrpl_control_thread: QThread | None = None
         self.slow_monitor_worker: SlowMonitorWorker | None = None
         self.slow_monitor_thread: QThread | None = None
+        self.lockin_worker: LockInAcquisitionWorker | None = None
+        self.lockin_thread: QThread | None = None
 
         self.latest_ch1 = np.array([], dtype=float)
         self.latest_ch2 = np.array([], dtype=float)
@@ -994,12 +1077,17 @@ class DiamondLevMainWindow(QMainWindow):
         self.spectrum_avg_amps_ch2: deque[np.ndarray] = deque(maxlen=4)
         self.default_redpitaya_host = "169.254.101.38"
         self.redpitaya_port = DEFAULT_MONITOR_PORT
-        self.scpi_start_command = DEFAULT_SCPI_START_COMMAND
+        # Legacy configuration key retained for settings-file compatibility;
+        # this application connects only to the native port-2222 server.
+        self.scpi_start_command = ""
         self.ssh_username: str | None = None
         self.ssh_password: str | None = None
         self.ssh_key_filename: str | None = None
         self.ssh_timeout_s = 8.0
         self._load_redpitaya_startup_config()
+        self.redpitaya_port = int(
+            os.environ.get("DIAMONDLEV_PORT", DEFAULT_MONITOR_PORT)
+        )
         self._setup_background_workers()
 
         self.t0 = time.time()
@@ -1103,7 +1191,6 @@ class DiamondLevMainWindow(QMainWindow):
         self.tabs = QTabWidget()
         self.tabs.tabBar().hide()
         self._build_live_tab()
-        self._build_laser_monitor_tab()
         self._build_scope_debug_tab()
         self._build_laser_modulation_tab()
         self._build_lockin_tab()
@@ -1136,7 +1223,6 @@ class DiamondLevMainWindow(QMainWindow):
         for index, text in enumerate(
             (
                 "Live",
-                "Laser Monitor",
                 "Scope",
                 "Laser Modulation",
                 "Lock-In",
@@ -1174,8 +1260,6 @@ class DiamondLevMainWindow(QMainWindow):
         active_tab = self._active_tab_name()
         if active_tab == "Live" and self.live_view_running:
             self._update_trend_plots()
-        elif active_tab == "Laser Monitor" and self.laser_monitor_running:
-            self._update_laser_monitor_plot()
         elif active_tab == "XY" and self.xy_running:
             self._update_xy_plot()
         elif active_tab == "Scope" and self.scope_debug_running:
@@ -1243,7 +1327,7 @@ class DiamondLevMainWindow(QMainWindow):
             pen=pg.mkPen("#ff8a16", width=1.4), name="In2"
         )
         self.monitor_pd_curve = self.trend_plot.plot(
-            pen=pg.mkPen("#2bd46f", width=1.8), name="Monitor PD"
+            pen=pg.mkPen("#2bd46f", width=1.8), name="Laser power monitor"
         )
         main.addWidget(self._wrap_panel("Continuous Trends", self.trend_plot), stretch=1)
 
@@ -1327,19 +1411,26 @@ class DiamondLevMainWindow(QMainWindow):
         laser_values_layout.setColumnStretch(0, 1)
         laser_values_layout.setColumnMinimumWidth(1, 96)
         self.monitor_pd_value = self._grid_value_row(
-            laser_values_layout, 0, "Monitor PD", "---"
+            laser_values_layout, 0, "Laser power", "--- mW"
         )
         layout.addWidget(laser_values)
         return box
 
     def _build_acquisition_panel(self) -> QGroupBox:
-        box = QGroupBox("Acquisition")
+        box = QGroupBox("Acquisition Settings")
         layout = QGridLayout(box)
+
+        self.acquisition_preset_box = QComboBox()
+        self.acquisition_preset_box.addItems(["Fast", "Balanced", "Slow / low frequency"])
+        self.acquisition_preset_box.setCurrentText("Balanced")
+        self.acquisition_preset_box.currentTextChanged.connect(
+            self._apply_acquisition_preset
+        )
 
         self.dec_box = QComboBox()
         for decimation in (1, 8, 64, 1024, 8192, 65536):
             self.dec_box.addItem(str(decimation), decimation)
-        self.dec_box.setCurrentText("64")
+        self.dec_box.setCurrentText("8192")
         self.dec_box.setMinimumWidth(120)
         self.dec_box.currentIndexChanged.connect(self.set_acquisition_decimation)
         self.backend_box = QComboBox()
@@ -1366,7 +1457,7 @@ class DiamondLevMainWindow(QMainWindow):
         self.ch1_check.setChecked(True)
         self.ch2_check = QCheckBox("In2")
         self.ch2_check.setChecked(True)
-        self.ain_check = QCheckBox("AIN0 (Monitor PD plot)")
+        self.ain_check = QCheckBox("Laser power trend")
         self.ain_check.setChecked(False)
         self.ch1_check.stateChanged.connect(self._update_channel_visibility)
         self.ch2_check.stateChanged.connect(self._update_channel_visibility)
@@ -1379,20 +1470,18 @@ class DiamondLevMainWindow(QMainWindow):
         self.start_btn.clicked.connect(self.start_acquisition)
         self.stop_btn.clicked.connect(self.stop_acquisition)
 
-        layout.addWidget(QLabel("Backend"), 0, 0)
-        layout.addWidget(self.backend_box, 0, 1)
+        layout.addWidget(QLabel("Preset"), 0, 0)
+        layout.addWidget(self.acquisition_preset_box, 0, 1)
         layout.addWidget(QLabel("Decimation"), 1, 0)
         layout.addWidget(self.dec_box, 1, 1)
         layout.addWidget(QLabel("Update"), 2, 0)
         layout.addWidget(self.update_box, 2, 1)
-        layout.addWidget(QLabel("AIN poll"), 3, 0)
+        layout.addWidget(QLabel("Laser power poll"), 3, 0)
         layout.addWidget(self.slow_poll_box, 3, 1)
         layout.addWidget(QLabel("Channels"), 4, 0, 1, 2)
         layout.addWidget(self.ch1_check, 5, 0, 1, 2)
         layout.addWidget(self.ch2_check, 6, 0, 1, 2)
         layout.addWidget(self.ain_check, 7, 0, 1, 2)
-        layout.addWidget(self.start_btn, 8, 0)
-        layout.addWidget(self.stop_btn, 8, 1)
 
         values = QFrame()
         values.setObjectName("valuePanel")
@@ -1410,12 +1499,46 @@ class DiamondLevMainWindow(QMainWindow):
         self.sample_rate_value = self._grid_value_row(
             values_layout, 0, "Sample rate", "---"
         )
-        layout.addWidget(values, 9, 0, 1, 2)
-        return box
+        self.acquisition_settings_dialog = QDialog(self)
+        self.acquisition_settings_dialog.setWindowTitle("Acquisition Settings")
+        self.acquisition_settings_dialog.setMinimumWidth(430)
+        dialog_layout = QVBoxLayout(self.acquisition_settings_dialog)
+        dialog_layout.addWidget(box)
+        close_btn = QPushButton("Close")
+        close_btn.clicked.connect(self.acquisition_settings_dialog.close)
+        dialog_layout.addWidget(close_btn)
+
+        compact = QGroupBox("Acquisition")
+        compact_layout = QGridLayout(compact)
+        self.acquisition_settings_btn = QPushButton("Settings...")
+        self.acquisition_settings_btn.clicked.connect(
+            self.acquisition_settings_dialog.show
+        )
+        compact_layout.addWidget(self.acquisition_settings_btn, 0, 0, 1, 2)
+        compact_layout.addWidget(self.start_btn, 1, 0)
+        compact_layout.addWidget(self.stop_btn, 1, 1)
+        compact_layout.addWidget(values, 2, 0, 1, 2)
+        self._apply_acquisition_preset("Balanced")
+        return compact
+
+    def _apply_acquisition_preset(self, name: str) -> None:
+        presets = {
+            "Fast": (1024, 50),
+            "Balanced": (8192, 200),
+            "Slow / low frequency": (65536, 500),
+        }
+        decimation, update_ms = presets.get(name, presets["Balanced"])
+        self.dec_box.setCurrentText(str(decimation))
+        self.update_box.setValue(update_ms)
 
     def _build_spectrum_controls(self) -> QGroupBox:
-        box = QGroupBox("Spectrum")
+        box = QGroupBox("FFT Settings")
         layout = QGridLayout(box)
+
+        self.fft_preset_box = QComboBox()
+        self.fft_preset_box.addItems(["Fast", "Balanced", "Precision"])
+        self.fft_preset_box.setCurrentText("Balanced")
+        self.fft_preset_box.currentTextChanged.connect(self._apply_fft_preset)
 
         self.fft_min_box = QSpinBox()
         self.fft_min_box.setRange(0, 100000)
@@ -1454,6 +1577,70 @@ class DiamondLevMainWindow(QMainWindow):
         self.live_fft_check = QCheckBox("Live FFT preview")
         self.live_fft_check.setChecked(False)
 
+        self.live_fft_preset_box = QComboBox()
+        self.live_fft_preset_box.addItems(
+            ["Very fast", "Fast", "Balanced", "Detailed"]
+        )
+        self.live_fft_preset_box.setCurrentText("Fast")
+        self.live_fft_length_box = QComboBox()
+        for points in (2048, 4096, 8192, 16384):
+            self.live_fft_length_box.addItem(f"{points} points", points)
+        self.live_fft_interval_box = QDoubleSpinBox()
+        self.live_fft_interval_box.setRange(0.05, 5.0)
+        self.live_fft_interval_box.setDecimals(2)
+        self.live_fft_interval_box.setSingleStep(0.05)
+        self.live_fft_interval_box.setSuffix(" s")
+        self.live_fft_interval_box.setButtonSymbols(
+            QAbstractSpinBox.ButtonSymbols.NoButtons
+        )
+        self.live_fft_window_box = QComboBox()
+        self.live_fft_window_box.addItems(["Rectangular", "Hann"])
+        self.live_fft_ch1_check = QCheckBox("In1")
+        self.live_fft_ch1_check.setChecked(True)
+        self.live_fft_ch2_check = QCheckBox("In2")
+        self.live_fft_ch2_check.setChecked(True)
+
+        self.live_fft_settings_dialog = QDialog(self)
+        self.live_fft_settings_dialog.setWindowTitle("Live FFT Settings")
+        self.live_fft_settings_dialog.setMinimumWidth(420)
+        live_dialog_layout = QGridLayout(self.live_fft_settings_dialog)
+        live_dialog_layout.addWidget(QLabel("Speed preset"), 0, 0)
+        live_dialog_layout.addWidget(self.live_fft_preset_box, 0, 1)
+        live_dialog_layout.addWidget(QLabel("FFT size"), 1, 0)
+        live_dialog_layout.addWidget(self.live_fft_length_box, 1, 1)
+        live_dialog_layout.addWidget(QLabel("Refresh interval"), 2, 0)
+        live_dialog_layout.addWidget(self.live_fft_interval_box, 2, 1)
+        live_dialog_layout.addWidget(QLabel("Window"), 3, 0)
+        live_dialog_layout.addWidget(self.live_fft_window_box, 3, 1)
+        live_dialog_layout.addWidget(QLabel("Channels"), 4, 0)
+        channel_row = QHBoxLayout()
+        channel_row.addWidget(self.live_fft_ch1_check)
+        channel_row.addWidget(self.live_fft_ch2_check)
+        channel_row.addStretch()
+        live_dialog_layout.addLayout(channel_row, 4, 1)
+        live_note = QLabel(
+            "Smaller FFT sizes update faster but have coarser frequency resolution."
+        )
+        live_note.setObjectName("mutedLabel")
+        live_note.setWordWrap(True)
+        live_dialog_layout.addWidget(live_note, 5, 0, 1, 2)
+        live_close_btn = QPushButton("Close")
+        live_close_btn.clicked.connect(self.live_fft_settings_dialog.close)
+        live_dialog_layout.addWidget(live_close_btn, 6, 0, 1, 2)
+
+        self.live_fft_preset_box.currentTextChanged.connect(
+            self._apply_live_fft_preset
+        )
+        self.live_fft_length_box.currentIndexChanged.connect(
+            self._update_live_fft_summary
+        )
+        self.live_fft_interval_box.valueChanged.connect(
+            self._update_live_fft_summary
+        )
+        self.live_fft_window_box.currentIndexChanged.connect(
+            self._update_live_fft_summary
+        )
+
         self.fft_clear_btn = QPushButton("Clear spectrum")
         self.fft_clear_btn.clicked.connect(self.clear_spectrum)
         self.fft_perform_btn = QPushButton("Perform FFT")
@@ -1465,22 +1652,79 @@ class DiamondLevMainWindow(QMainWindow):
         self.fft_elapsed_label = QLabel("Elapsed: 0 s / 10 s")
         self.fft_elapsed_label.setObjectName("mutedLabel")
 
-        layout.addWidget(QLabel("Length"), 0, 0)
-        layout.addWidget(self.fft_duration_box, 0, 1)
-        layout.addWidget(QLabel("Window"), 1, 0)
-        layout.addWidget(self.fft_window_box, 1, 1)
-        layout.addWidget(self.fft_average_check, 2, 0)
-        layout.addWidget(self.fft_average_count_box, 2, 1)
-        layout.addWidget(QLabel("Min freq"), 3, 0)
-        layout.addWidget(self.fft_min_box, 3, 1)
-        layout.addWidget(QLabel("Max freq"), 4, 0)
-        layout.addWidget(self.fft_max_box, 4, 1)
-        layout.addWidget(self.live_fft_check, 5, 0, 1, 2)
-        layout.addWidget(self.fft_perform_btn, 6, 0)
-        layout.addWidget(self.fft_clear_btn, 6, 1)
-        layout.addWidget(self.fft_progress, 7, 0, 1, 2)
-        layout.addWidget(self.fft_elapsed_label, 8, 0, 1, 2)
-        return box
+        layout.addWidget(QLabel("Preset"), 0, 0)
+        layout.addWidget(self.fft_preset_box, 0, 1)
+        layout.addWidget(QLabel("Record length"), 1, 0)
+        layout.addWidget(self.fft_duration_box, 1, 1)
+        layout.addWidget(QLabel("Window"), 2, 0)
+        layout.addWidget(self.fft_window_box, 2, 1)
+        layout.addWidget(self.fft_average_check, 3, 0)
+        layout.addWidget(self.fft_average_count_box, 3, 1)
+        layout.addWidget(QLabel("Min frequency"), 4, 0)
+        layout.addWidget(self.fft_min_box, 4, 1)
+        layout.addWidget(QLabel("Max frequency"), 5, 0)
+        layout.addWidget(self.fft_max_box, 5, 1)
+
+        self.fft_settings_dialog = QDialog(self)
+        self.fft_settings_dialog.setWindowTitle("FFT Settings")
+        self.fft_settings_dialog.setMinimumWidth(460)
+        self.fft_settings_layout = QVBoxLayout(self.fft_settings_dialog)
+        self.fft_settings_layout.addWidget(box)
+        self.fft_settings_close_btn = QPushButton("Close")
+        self.fft_settings_close_btn.clicked.connect(self.fft_settings_dialog.close)
+        self.fft_settings_layout.addWidget(self.fft_settings_close_btn)
+
+        compact = QGroupBox("Spectrum")
+        compact_layout = QGridLayout(compact)
+        self.fft_settings_btn = QPushButton("FFT Settings...")
+        self.fft_settings_btn.clicked.connect(self.fft_settings_dialog.show)
+        compact_layout.addWidget(self.fft_settings_btn, 0, 0, 1, 2)
+        compact_layout.addWidget(self.fft_perform_btn, 1, 0)
+        compact_layout.addWidget(self.fft_clear_btn, 1, 1)
+        compact_layout.addWidget(self.fft_progress, 2, 0, 1, 2)
+        compact_layout.addWidget(self.fft_elapsed_label, 3, 0, 1, 2)
+        self._apply_fft_preset("Balanced")
+        self._apply_live_fft_preset("Fast")
+        return compact
+
+    def _apply_fft_preset(self, name: str) -> None:
+        presets = {
+            "Fast": ("10 s", "Hann", False, 2),
+            "Balanced": ("30 s", "Hann", True, 4),
+            "Precision": ("1 min", "Blackman", True, 8),
+        }
+        duration, window, averaging, count = presets.get(
+            name, presets["Balanced"]
+        )
+        self.fft_duration_box.setCurrentText(duration)
+        self.fft_window_box.setCurrentText(window)
+        self.fft_average_check.setChecked(averaging)
+        self.fft_average_count_box.setValue(count)
+        self.update_spectrum_settings()
+
+    def _apply_live_fft_preset(self, name: str) -> None:
+        presets = {
+            "Very fast": (2048, 0.05, "Hann"),
+            "Fast": (4096, 0.20, "Hann"),
+            "Balanced": (8192, 0.50, "Hann"),
+            "Detailed": (16384, 1.00, "Hann"),
+        }
+        points, interval_s, window = presets.get(name, presets["Fast"])
+        index = self.live_fft_length_box.findData(points)
+        if index >= 0:
+            self.live_fft_length_box.setCurrentIndex(index)
+        self.live_fft_interval_box.setValue(interval_s)
+        self.live_fft_window_box.setCurrentText(window)
+        self._update_live_fft_summary()
+
+    def _update_live_fft_summary(self) -> None:
+        if not hasattr(self, "live_fft_summary_label"):
+            return
+        points = int(self.live_fft_length_box.currentData())
+        interval_s = float(self.live_fft_interval_box.value())
+        self.live_fft_summary_label.setText(
+            f"{points} points | target refresh {interval_s:.2f} s"
+        )
 
     def _build_logging_panel(self) -> QGroupBox:
         box = QGroupBox("Logging")
@@ -1576,6 +1820,12 @@ class DiamondLevMainWindow(QMainWindow):
         layout = QVBoxLayout(tab)
         layout.setContentsMargins(0, 0, 0, 0)
         layout.setSpacing(10)
+        self.scope_settings_debounce_timer = QTimer(self)
+        self.scope_settings_debounce_timer.setSingleShot(True)
+        self.scope_settings_debounce_timer.setInterval(120)
+        self.scope_settings_debounce_timer.timeout.connect(
+            self.update_pyrpl_scope_settings
+        )
 
         run_controls = self._view_controls(
             "Scope",
@@ -1589,6 +1839,8 @@ class DiamondLevMainWindow(QMainWindow):
         self.scope_auto_btn = QPushButton("Auto Set")
         self.scope_auto_btn.clicked.connect(self.scope_auto_set)
         run_layout.insertWidget(3, self.scope_auto_btn)
+        self.scope_settings_btn = QPushButton("Scope Settings...")
+        run_layout.insertWidget(4, self.scope_settings_btn)
 
         self.scope_in1_check = QCheckBox("In1")
         self.scope_in1_check.setChecked(True)
@@ -1644,7 +1896,7 @@ class DiamondLevMainWindow(QMainWindow):
             steps=800,
         )
         self.scope_trigger_level_box.valueChanged.connect(
-            lambda _value: self.update_pyrpl_scope_settings()
+            lambda _value: self._schedule_scope_settings_update()
         )
 
         self.scope_average_check = QCheckBox("Average decimated samples")
@@ -1659,7 +1911,6 @@ class DiamondLevMainWindow(QMainWindow):
         trigger_layout.addWidget(self.scope_trigger_level_box, 0, 4, 2, 2)
         trigger_layout.addWidget(self.scope_average_check, 0, 6)
         trigger_layout.setColumnStretch(7, 1)
-        layout.addWidget(trigger_panel)
 
         scale_panel = QFrame()
         scale_panel.setObjectName("plotPanel")
@@ -1771,7 +2022,16 @@ class DiamondLevMainWindow(QMainWindow):
         scale_layout.addWidget(vertical_group, 0, 1)
         scale_layout.setColumnStretch(0, 1)
         scale_layout.setColumnStretch(1, 2)
-        layout.addWidget(scale_panel)
+        self.scope_settings_dialog = QDialog(self)
+        self.scope_settings_dialog.setWindowTitle("Scope Settings")
+        self.scope_settings_dialog.setMinimumWidth(900)
+        scope_settings_layout = QVBoxLayout(self.scope_settings_dialog)
+        scope_settings_layout.addWidget(trigger_panel)
+        scope_settings_layout.addWidget(scale_panel)
+        scope_settings_close_btn = QPushButton("Close")
+        scope_settings_close_btn.clicked.connect(self.scope_settings_dialog.close)
+        scope_settings_layout.addWidget(scope_settings_close_btn)
+        self.scope_settings_btn.clicked.connect(self.scope_settings_dialog.show)
 
         self.scope_plot = pg.PlotWidget()
         self.scope_plot.setLabel("bottom", "Time", units="s")
@@ -1879,6 +2139,23 @@ class DiamondLevMainWindow(QMainWindow):
         layout.setSpacing(10)
         layout.addWidget(self._build_spectrum_controls())
 
+        live_controls = QFrame()
+        live_controls.setObjectName("plotPanel")
+        live_layout = QHBoxLayout(live_controls)
+        live_layout.setContentsMargins(12, 7, 12, 7)
+        live_layout.addWidget(self.live_fft_check)
+        self.live_fft_settings_btn = QPushButton("Live FFT Settings...")
+        self.live_fft_settings_btn.clicked.connect(
+            self.live_fft_settings_dialog.show
+        )
+        live_layout.addWidget(self.live_fft_settings_btn)
+        self.live_fft_summary_label = QLabel()
+        self.live_fft_summary_label.setObjectName("mutedLabel")
+        live_layout.addWidget(self.live_fft_summary_label)
+        live_layout.addStretch()
+        layout.addWidget(live_controls)
+        self._update_live_fft_summary()
+
         display_controls = QFrame()
         display_controls.setObjectName("plotPanel")
         display_layout = QHBoxLayout(display_controls)
@@ -1895,11 +2172,14 @@ class DiamondLevMainWindow(QMainWindow):
 
         self.fft_log_frequency_check = QCheckBox("Log frequency axis")
         self.fft_log_frequency_check.stateChanged.connect(
-            lambda state: self.fft_plot.setLogMode(x=bool(state), y=False)
+            self._update_fft_frequency_axis
         )
         display_layout.addWidget(self.fft_log_frequency_check)
         display_layout.addStretch()
-        layout.addWidget(display_controls)
+        self.fft_settings_layout.insertWidget(
+            self.fft_settings_layout.count() - 1,
+            display_controls,
+        )
 
         self.fft_plot = pg.PlotWidget()
         self.fft_plot.setLabel("bottom", "Frequency", units="Hz")
@@ -2035,7 +2315,26 @@ class DiamondLevMainWindow(QMainWindow):
         grid.addWidget(self.asg_start_btn, 4, 0, 1, 2)
         grid.addWidget(self.asg_stop_btn, 4, 2, 1, 2)
         grid.addWidget(self.asg_status_label, 5, 0, 1, 4)
-        layout.addWidget(box)
+        self.modulation_settings_dialog = QDialog(self)
+        self.modulation_settings_dialog.setWindowTitle("Laser Modulation Settings")
+        self.modulation_settings_dialog.setMinimumWidth(560)
+        modulation_settings_layout = QVBoxLayout(self.modulation_settings_dialog)
+        modulation_settings_layout.addWidget(box)
+        modulation_close_btn = QPushButton("Close")
+        modulation_close_btn.clicked.connect(self.modulation_settings_dialog.close)
+        modulation_settings_layout.addWidget(modulation_close_btn)
+
+        compact = QGroupBox("Laser Modulation - OUT1")
+        compact_layout = QGridLayout(compact)
+        self.modulation_settings_btn = QPushButton("Modulation Settings...")
+        self.modulation_settings_btn.clicked.connect(
+            self.modulation_settings_dialog.show
+        )
+        compact_layout.addWidget(self.modulation_settings_btn, 0, 0, 1, 2)
+        compact_layout.addWidget(self.asg_start_btn, 1, 0)
+        compact_layout.addWidget(self.asg_stop_btn, 1, 1)
+        compact_layout.addWidget(self.asg_status_label, 2, 0, 1, 2)
+        layout.addWidget(compact)
 
         layout.addWidget(self._settings_group("DiamondLev Safety Defaults", [
             "OUT1 amplitude is limited to 1.0 V in the GUI and backend.",
@@ -2046,94 +2345,29 @@ class DiamondLevMainWindow(QMainWindow):
         self.tabs.addTab(tab, "Laser Modulation")
 
     def _build_lockin_tab(self) -> None:
-        tab = QWidget()
-        layout = QVBoxLayout(tab)
-        layout.addWidget(self._build_lockin_panel())
-        layout.addStretch()
-        self.tabs.addTab(tab, "Lock-In")
+        self.lockin_tab = LockInTab()
 
-    def _build_lockin_panel(self) -> QGroupBox:
-        box = QGroupBox("Native FPGA Lock-In")
-        layout = QGridLayout(box)
+        # Compatibility aliases keep all existing command-routing and status
+        # code in MainWindow unchanged.
+        self.lockin_module_box = self.lockin_tab.module_box
+        self.lockin_input_box = self.lockin_tab.input_box
+        self.lockin_frequency_box = self.lockin_tab.frequency_box
+        self.lockin_bandwidth_box = self.lockin_tab.bandwidth_box
+        self.lockin_phase_box = self.lockin_tab.phase_box
+        self.lockin_gain_box = self.lockin_tab.gain_box
+        self.lockin_cycles_box = self.lockin_tab.cycles_box
+        self.lockin_update_box = self.lockin_tab.update_box
+        self.lockin_output_box = self.lockin_tab.output_box
+        self.lockin_signal_box = self.lockin_tab.signal_box
+        self.lockin_apply_btn = self.lockin_tab.apply_btn
+        self.lockin_stop_btn = self.lockin_tab.stop_btn
+        self.lockin_sync_btn = self.lockin_tab.sync_btn
+        self.lockin_status_label = self.lockin_tab.status_label
 
-        self.lockin_module_box = QComboBox()
-        self.lockin_module_box.addItems(["iq0", "iq1", "iq2"])
-        self.lockin_input_box = QComboBox()
-        self.lockin_input_box.addItem("In1", "in1")
-        self.lockin_input_box.addItem("In2", "in2")
-
-        self.lockin_frequency_box = QDoubleSpinBox()
-        self.lockin_frequency_box.setRange(0.1, 62.5e6)
-        self.lockin_frequency_box.setValue(1000.0)
-        self.lockin_frequency_box.setSuffix(" Hz")
-        self.lockin_frequency_box.setDecimals(1)
-        self.lockin_frequency_box.setButtonSymbols(QAbstractSpinBox.ButtonSymbols.NoButtons)
-
-        self.lockin_bandwidth_box = QDoubleSpinBox()
-        self.lockin_bandwidth_box.setRange(0.0, 10e6)
-        self.lockin_bandwidth_box.setValue(100.0)
-        self.lockin_bandwidth_box.setSuffix(" Hz")
-        self.lockin_bandwidth_box.setDecimals(1)
-        self.lockin_bandwidth_box.setButtonSymbols(QAbstractSpinBox.ButtonSymbols.NoButtons)
-
-        self.lockin_phase_box = QDoubleSpinBox()
-        self.lockin_phase_box.setRange(-180.0, 180.0)
-        self.lockin_phase_box.setValue(0.0)
-        self.lockin_phase_box.setSuffix(" deg")
-        self.lockin_phase_box.setDecimals(2)
-        self.lockin_phase_box.setButtonSymbols(QAbstractSpinBox.ButtonSymbols.NoButtons)
-
-        self.lockin_gain_box = QDoubleSpinBox()
-        self.lockin_gain_box.setRange(-1e6, 1e6)
-        self.lockin_gain_box.setValue(1.0)
-        self.lockin_gain_box.setDecimals(3)
-        self.lockin_gain_box.setButtonSymbols(QAbstractSpinBox.ButtonSymbols.NoButtons)
-
-        self.lockin_output_box = QComboBox()
-        for label, value in (
-            ("Off", "off"),
-            ("OUT2", "out2"),
-            ("OUT1", "out1"),
-            ("Both", "both"),
-        ):
-            self.lockin_output_box.addItem(label, value)
-        self.lockin_signal_box = QComboBox()
-        for label, value in (
-            ("Quadrature", "quadrature"),
-            ("Output direct", "output_direct"),
-            ("PFD", "pfd"),
-            ("Off", "off"),
-        ):
-            self.lockin_signal_box.addItem(label, value)
-
-        self.lockin_apply_btn = QPushButton("Apply Lock-In")
-        self.lockin_apply_btn.setObjectName("startButton")
         self.lockin_apply_btn.clicked.connect(self.apply_lockin_settings)
-        self.lockin_sync_btn = QPushButton("Sync From Modulation")
+        self.lockin_stop_btn.clicked.connect(self.stop_lockin)
         self.lockin_sync_btn.clicked.connect(self.sync_lockin_from_modulation)
-        self.lockin_status_label = QLabel("Native IQ backend planned")
-        self.lockin_status_label.setObjectName("mutedLabel")
-
-        layout.addWidget(QLabel("Module"), 0, 0)
-        layout.addWidget(self.lockin_module_box, 0, 1)
-        layout.addWidget(QLabel("Input"), 1, 0)
-        layout.addWidget(self.lockin_input_box, 1, 1)
-        layout.addWidget(QLabel("Frequency"), 2, 0)
-        layout.addWidget(self.lockin_frequency_box, 2, 1)
-        layout.addWidget(QLabel("Bandwidth"), 3, 0)
-        layout.addWidget(self.lockin_bandwidth_box, 3, 1)
-        layout.addWidget(QLabel("Phase"), 4, 0)
-        layout.addWidget(self.lockin_phase_box, 4, 1)
-        layout.addWidget(QLabel("Gain"), 5, 0)
-        layout.addWidget(self.lockin_gain_box, 5, 1)
-        layout.addWidget(QLabel("Output signal"), 6, 0)
-        layout.addWidget(self.lockin_signal_box, 6, 1)
-        layout.addWidget(QLabel("Output route"), 7, 0)
-        layout.addWidget(self.lockin_output_box, 7, 1)
-        layout.addWidget(self.lockin_sync_btn, 8, 0, 1, 2)
-        layout.addWidget(self.lockin_apply_btn, 9, 0, 1, 2)
-        layout.addWidget(self.lockin_status_label, 10, 0, 1, 2)
-        return box
+        self.tabs.addTab(self.lockin_tab, "Lock-In")
 
     def _build_feedback_tab(self) -> None:
         tab = QWidget()
@@ -2226,15 +2460,15 @@ class DiamondLevMainWindow(QMainWindow):
         tab = QWidget()
         layout = QVBoxLayout(tab)
         layout.addWidget(self._settings_group("Red Pitaya", [
-            "Default SCPI endpoint: 169.254.73.4:5000",
-            "Connect performs a port-5000 health check before opening the SCPI client.",
-            "Acquisition uses ACQ:RST, ACQ:DEC, ACQ:START, and ACQ:TRIG NOW.",
+            "Native endpoint: 169.254.101.38:2222",
+            "Connect validates the DiamondLev server with PING and IDN.",
+            "No SCPI service or port 5000 is used.",
         ]))
         layout.addWidget(self._settings_group("Native FPGA Modules", [
-            "Native DiamondLev board-server protocol is used for fast scope; ASG, IQ, and PID are planned in diamondlev.fpga.",
+            "Native DiamondLev protocol provides scope, board FFT, ASG, and FPGA-clocked lock-in acquisition.",
             "Board server source lives in redpitaya_server/ and listens on TCP port 2222.",
             "Laser modulation is routed to OUT1 with a +/-1 V software limit.",
-            "Lock-In input defaults to In1/In2 detector channels and can sync frequency from modulation.",
+            "Lock-In accepts IN1/IN2 and can use OUT1/OUT2 as its phase-coherent timing reference.",
         ]))
         layout.addWidget(self._settings_group("Signal Names", [
             "In1 = Red Pitaya IN1 detector channel",
@@ -2418,7 +2652,7 @@ class DiamondLevMainWindow(QMainWindow):
             password=self.ssh_password,
             key_filename=self.ssh_key_filename,
             command=self.scpi_start_command,
-            scpi_port=DEFAULT_MONITOR_PORT,
+            scpi_port=self.redpitaya_port,
             timeout_s=self.ssh_timeout_s,
         )
         self.startup_thread = QThread(self)
@@ -2589,7 +2823,7 @@ class DiamondLevMainWindow(QMainWindow):
             return
         self.slow_monitor_worker = SlowMonitorWorker(
             host=self.ip_box.text().strip(),
-            port=DEFAULT_MONITOR_PORT,
+            port=self.redpitaya_port,
             poll_hz=self.slow_monitor_poll_hz,
             timeout_s=1.0,
         )
@@ -2883,6 +3117,21 @@ class DiamondLevMainWindow(QMainWindow):
         if active_tab == "Spectrum" and self.live_fft_check.isChecked():
             live_fft_packet = dict(packet)
             live_fft_packet["backend"] = self.rp
+            live_fft_packet["live_fft_length"] = int(
+                self.live_fft_length_box.currentData()
+            )
+            live_fft_packet["live_fft_interval_s"] = float(
+                self.live_fft_interval_box.value()
+            )
+            live_fft_packet["live_fft_window"] = (
+                self.live_fft_window_box.currentText().lower()
+            )
+            live_fft_packet["live_fft_ch1"] = (
+                self.live_fft_ch1_check.isChecked()
+            )
+            live_fft_packet["live_fft_ch2"] = (
+                self.live_fft_ch2_check.isChecked()
+            )
             self.live_spectrum_frame_requested.emit(live_fft_packet)
         plot_t0 = time.perf_counter()
         self.acquisition_update_count += 1
@@ -3078,11 +3327,11 @@ class DiamondLevMainWindow(QMainWindow):
         show_pd = self.ain_check.isChecked()
         self.lp11x_rms_curve.setData(t, data["lp11x_rms"]) if show_x else self.lp11x_rms_curve.setData([])
         self.lp11y_rms_curve.setData(t, data["lp11y_rms"]) if show_y else self.lp11y_rms_curve.setData([])
-        self.monitor_pd_curve.setData(monitor["t"], monitor["ain0"]) if show_pd else self.monitor_pd_curve.setData([])
+        self.monitor_pd_curve.setData(monitor["t"], monitor["laser_power"]) if show_pd else self.monitor_pd_curve.setData([])
         values = self._finite_plot_values(
             data["lp11x_rms"] if show_x else np.array([], dtype=float),
             data["lp11y_rms"] if show_y else np.array([], dtype=float),
-            monitor["ain0"] if show_pd else np.array([], dtype=float),
+            monitor["laser_power"] if show_pd else np.array([], dtype=float),
         )
         x_axis = t if t.size else monitor["t"]
         self._scale_plot(self.trend_plot, x_axis, values, minimum_span=0.05)
@@ -3607,11 +3856,30 @@ class DiamondLevMainWindow(QMainWindow):
         if combined.size:
             ymin, ymax = self._robust_limits(combined, minimum_span=20.0)
             self.fft_plot.setYRange(ymin, ymax, padding=0.05)
-        self.fft_plot.setXRange(
-            float(self.fft_min_box.value()),
-            float(self.fft_max_box.value()),
-            padding=0,
-        )
+        self._update_fft_frequency_axis()
+
+    def _update_fft_frequency_axis(self, _state: int | None = None) -> None:
+        """Apply the selected Hz span in the plot's active coordinate system."""
+        log_frequency = self.fft_log_frequency_check.isChecked()
+        minimum_hz = float(self.fft_min_box.value())
+        maximum_hz = float(self.fft_max_box.value())
+        if maximum_hz <= minimum_hz:
+            maximum_hz = minimum_hz + 1.0
+
+        self.fft_plot.setLogMode(x=log_frequency, y=False)
+        if log_frequency:
+            # pyqtgraph transforms frequency data to log10 internally. ViewBox
+            # ranges therefore also need log10 coordinates; passing 1..200
+            # here would mean 10^1..10^200 Hz and collapse the trace at x=0.
+            minimum_hz = max(minimum_hz, 1e-3)
+            maximum_hz = max(maximum_hz, minimum_hz * 1.001)
+            self.fft_plot.setXRange(
+                float(np.log10(minimum_hz)),
+                float(np.log10(maximum_hz)),
+                padding=0,
+            )
+        else:
+            self.fft_plot.setXRange(minimum_hz, maximum_hz, padding=0)
 
     def _update_fft_peak_display(
         self,
@@ -3730,6 +3998,9 @@ class DiamondLevMainWindow(QMainWindow):
             self.acquisition_scope_settings_requested.emit(settings)
             self.status_bar.setText("Native FPGA scope settings updated")
 
+    def _schedule_scope_settings_update(self) -> None:
+        self.scope_settings_debounce_timer.start()
+
     def update_laser_button_state(self) -> None:
         self.laser_on_btn.setProperty("active", self.laser_on)
         self.laser_off_btn.setProperty("active", not self.laser_on)
@@ -3737,9 +4008,6 @@ class DiamondLevMainWindow(QMainWindow):
         self.laser_on_btn.style().polish(self.laser_on_btn)
         self.laser_off_btn.style().unpolish(self.laser_off_btn)
         self.laser_off_btn.style().polish(self.laser_off_btn)
-
-    def start_redpitaya_scpi(self, host: str) -> tuple[bool, str]:
-        return RedPitaya.start_redpitaya_scpi(host)
 
     def update_spectrum_settings(self) -> None:
         self.spectrum_duration_s = int(self.fft_duration_box.currentData())
@@ -3754,9 +4022,14 @@ class DiamondLevMainWindow(QMainWindow):
             "window": self.spectrum_window,
             "fmin": self.fft_min_box.value(),
             "fmax": self.fft_max_box.value(),
-            "log_amplitude": self.log_fft_check.isChecked(),
+            "log_amplitude": (
+                self.log_fft_check.isChecked()
+                if hasattr(self, "log_fft_check") else True
+            ),
         }
         self.spectrum_settings_requested.emit(settings)
+        if hasattr(self, "fft_plot"):
+            self._update_fft_frequency_axis()
 
     def start_laser_modulation(self) -> None:
         if self.rp is None or not self.rp.is_connected:
@@ -3788,6 +4061,7 @@ class DiamondLevMainWindow(QMainWindow):
             {
                 "kind": "asg_start",
                 "host": self.ip_box.text().strip(),
+                "port": self.redpitaya_port,
                 "module": self.asg_module_box.currentText(),
                 "waveform": str(self.asg_waveform_box.currentData()),
                 "frequency_hz": float(self.asg_frequency_box.value()),
@@ -3805,34 +4079,116 @@ class DiamondLevMainWindow(QMainWindow):
             {
                 "kind": "asg_stop",
                 "host": self.ip_box.text().strip(),
+                "port": self.redpitaya_port,
                 "module": self.asg_module_box.currentText(),
             }
         )
 
     def sync_lockin_from_modulation(self) -> None:
         self.lockin_frequency_box.setValue(float(self.asg_frequency_box.value()))
-        self.lockin_status_label.setText("Lock-in frequency synced from OUT1 modulation")
+        out1_index = self.lockin_output_box.findData("out1")
+        if out1_index >= 0:
+            self.lockin_output_box.setCurrentIndex(out1_index)
+        self.lockin_status_label.setText(
+            "Frequency and FPGA timing reference synced from OUT1 modulation"
+        )
 
     def apply_lockin_settings(self) -> None:
         if self.rp is None or not self.rp.is_connected:
             QMessageBox.warning(self, "No Red Pitaya", "Connect to Red Pitaya first.")
             return
-        self.lockin_apply_btn.setEnabled(False)
-        self.lockin_status_label.setText("Applying native lock-in...")
-        self.pyrpl_command_requested.emit(
-            {
-                "kind": "lockin",
-                "host": self.ip_box.text().strip(),
-                "module": self.lockin_module_box.currentText(),
-                "input_signal": str(self.lockin_input_box.currentData()),
-                "frequency_hz": float(self.lockin_frequency_box.value()),
-                "bandwidth_hz": float(self.lockin_bandwidth_box.value()),
-                "phase_deg": float(self.lockin_phase_box.value()),
-                "gain": float(self.lockin_gain_box.value()),
-                "output_signal": str(self.lockin_signal_box.currentData()),
-                "output_direct": str(self.lockin_output_box.currentData()),
-            }
+        if self.worker is None:
+            QMessageBox.warning(
+                self,
+                "Acquisition not running",
+                "Start live acquisition before starting the lock-in.",
+            )
+            return
+        if self.lockin_thread is not None:
+            self.stop_lockin()
+            return
+
+        settings: dict[str, object] = {
+            "input_signal": str(self.lockin_input_box.currentData()),
+            "frequency_hz": float(self.lockin_frequency_box.value()),
+            "bandwidth_hz": float(self.lockin_bandwidth_box.value()),
+            "phase_deg": float(self.lockin_phase_box.value()),
+            "gain": float(self.lockin_gain_box.value()),
+            "integration_cycles": float(self.lockin_cycles_box.value()),
+            "update_s": float(self.lockin_update_box.value()),
+            "output_signal": str(self.lockin_signal_box.currentData()),
+            "output_direct": str(self.lockin_output_box.currentData()),
+        }
+        selected_route = str(settings["output_direct"])
+        settings["reference_source"] = (
+            "out1" if selected_route == "both" else selected_route
         )
+        self.lockin_tab.clear_measurements()
+        self.lockin_worker = LockInAcquisitionWorker(
+            host=self.ip_box.text().strip(),
+            port=self.redpitaya_port,
+            settings=settings,
+            update_s=float(settings["update_s"]),
+        )
+        self.lockin_thread = QThread(self)
+        self.lockin_worker.moveToThread(self.lockin_thread)
+        self.lockin_thread.started.connect(self.lockin_worker.run)
+        self.lockin_worker.data_ready.connect(self._handle_lockin_measurement)
+        self.lockin_worker.status.connect(self._handle_lockin_status)
+        self.lockin_worker.finished.connect(self.lockin_thread.quit)
+        self.lockin_worker.finished.connect(self.lockin_worker.deleteLater)
+        self.lockin_thread.finished.connect(self.lockin_thread.deleteLater)
+        self.lockin_thread.finished.connect(self._clear_lockin_thread)
+        self.lockin_apply_btn.setEnabled(False)
+        self.lockin_stop_btn.setEnabled(True)
+        route = str(settings["output_direct"])
+        reference_text = (
+            "internal FPGA reference" if route == "off"
+            else f"{route.upper()} timing reference; output routing disabled"
+        )
+        self.lockin_status_label.setText(
+            f"Starting board lock-in ({reference_text})..."
+        )
+        self.lockin_thread.start()
+
+    def stop_lockin(self) -> None:
+        if self.lockin_worker is not None:
+            self.lockin_worker.stop()
+            self.lockin_status_label.setText("Stopping lock-in...")
+        elif self.lockin_thread is not None:
+            self.lockin_thread.quit()
+        else:
+            self.lockin_apply_btn.setEnabled(True)
+            self.lockin_stop_btn.setEnabled(False)
+
+    def _clear_lockin_thread(self) -> None:
+        self.lockin_worker = None
+        self.lockin_thread = None
+        self.lockin_apply_btn.setEnabled(True)
+        self.lockin_stop_btn.setEnabled(False)
+        self.lockin_status_label.setText("Lock-in stopped")
+
+    def _handle_lockin_measurement(self, measurement: object) -> None:
+        data = dict(measurement)
+        self.lockin_tab.append_measurement(data)
+        route = str(data.get("output_direct", "off"))
+        route_text = (
+            "internal FPGA reference" if route == "off"
+            else f"{route.upper()} reference (not driven by lock-in)"
+        )
+        timing_text = (
+            "FPGA+ASG coherent" if bool(data.get("asg_coherent", False))
+            else "FPGA sample timed" if bool(data.get("fpga_sample_timed", False))
+            else "legacy timing"
+        )
+        self.lockin_status_label.setText(
+            f"{self.lockin_input_box.currentText()} @ "
+            f"{float(data.get('reference_frequency_hz', self.lockin_frequency_box.value())):.9g} Hz | "
+            f"{timing_text} | {route_text}"
+        )
+
+    def _handle_lockin_status(self, message: str) -> None:
+        self.lockin_status_label.setText(message)
 
     def apply_pid_settings(self) -> None:
         if self.rp is None or not self.rp.is_connected:
@@ -3852,6 +4208,7 @@ class DiamondLevMainWindow(QMainWindow):
             {
                 "kind": "pid",
                 "host": self.ip_box.text().strip(),
+                "port": self.redpitaya_port,
                 "module": self.pid_module_box.currentText(),
                 "input_signal": str(self.pid_input_box.currentData()),
                 "output_direct": str(self.pid_output_box.currentData()),
@@ -3982,7 +4339,11 @@ class DiamondLevMainWindow(QMainWindow):
             self.scpi_state_label.setText(scpi_state)
         elif connected:
             self.scpi_state_label.setText("Ready")
-        self.monitor_pd_value.setText(self._format_monitor_pd(self.latest_ain))
+        laser_power_mw = self._laser_power_mw(self.latest_ain)
+        self.monitor_pd_value.setText(
+            "--- mW" if not np.isfinite(laser_power_mw)
+            else f"{laser_power_mw:.4g} mW"
+        )
         self.lp11x_rms_value.setText(self._format_detector_rms(ch1_rms))
         self.lp11y_rms_value.setText(self._format_detector_rms(ch2_rms))
         self.sample_rate_value.setText(self._format_sample_rate(self.latest_fs))
@@ -4023,6 +4384,7 @@ class DiamondLevMainWindow(QMainWindow):
 
     def closeEvent(self, event: Any) -> None:
         self.watchdog_timer.stop()
+        self.stop_lockin()
         self.stop_acquisition()
         self.stop_slow_monitor()
         if self.thread:
@@ -4031,6 +4393,9 @@ class DiamondLevMainWindow(QMainWindow):
         if self.slow_monitor_thread:
             self.slow_monitor_thread.quit()
             self.slow_monitor_thread.wait(1000)
+        if self.lockin_thread:
+            self.lockin_thread.quit()
+            self.lockin_thread.wait(1000)
         if self.rp:
             self.rp.close()
         self.log_stop_requested.emit()
