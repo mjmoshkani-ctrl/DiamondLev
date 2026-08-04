@@ -28,11 +28,11 @@ python -m diamondlev.app
 
 ## Development safety
 
-The known-good project remains at `E:\Diamond levitation\DiamondLev`. This
-development copy can target an alternate server port with:
+The configured Red Pitaya native server listens on port `2222`. To override it
+temporarily for a special test server, set `DIAMONDLEV_PORT` before launch:
 
 ```powershell
-$env:DIAMONDLEV_PORT = "2223"
+$env:DIAMONDLEV_PORT = "2222"
 python diamond_redpitaya_gui.py
 ```
 

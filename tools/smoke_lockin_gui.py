@@ -7,7 +7,7 @@ from pathlib import Path
 
 
 os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
-os.environ.setdefault("DIAMONDLEV_PORT", "2223")
+os.environ.setdefault("DIAMONDLEV_PORT", "2222")
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
 
 from PyQt6.QtCore import QTimer  # noqa: E402

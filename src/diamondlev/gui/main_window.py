@@ -3038,6 +3038,7 @@ class DiamondLevMainWindow(QMainWindow):
             {
                 "kind": "asg_stop",
                 "host": self.ip_box.text().strip(),
+                "port": self.redpitaya_port,
                 "module": self.asg_module_box.currentText(),
             }
         )
