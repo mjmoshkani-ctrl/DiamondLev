@@ -258,6 +258,13 @@ class NativeFpgaBackend:
 
     def set_laser(self, enabled: bool, pin: str = "DIO1_P") -> None:
         self.set_dio(pin, enabled)
+        actual = self.get_dio(pin)
+        if actual != enabled:
+            expected = "high" if enabled else "low"
+            observed = "high" if actual else "low"
+            raise NativeFpgaError(
+                f"Laser enable pin {pin} did not latch {expected}; read back {observed}"
+            )
 
     def _ensure_stream(self, decimation: int, channels: int) -> None:
         if channels == 0:

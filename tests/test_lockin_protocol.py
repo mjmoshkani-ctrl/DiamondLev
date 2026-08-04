@@ -11,9 +11,43 @@ from pathlib import Path
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
 
 from diamondlev.fpga.diamondlev_client import DiamondLevFpgaClient  # noqa: E402
+from diamondlev.fpga.backend import NativeFpgaBackend, NativeFpgaError  # noqa: E402
 
 
 class LockInProtocolTests(unittest.TestCase):
+    def test_laser_dio_write_is_verified(self) -> None:
+        backend = NativeFpgaBackend("unused")
+        writes: list[tuple[str, bool]] = []
+
+        class FakeClient:
+            def set_dio(self, pin: str, state: bool) -> str:
+                writes.append((pin, state))
+                return "OK SET_DIO 1"
+
+            def get_dio(self, pin: str) -> bool:
+                self.pin = pin
+                return True
+
+        backend.client = FakeClient()  # type: ignore[assignment]
+        backend.set_laser(True, "DIO1_P")
+
+        self.assertEqual(writes, [("DIO1_P", True)])
+
+    def test_laser_dio_readback_mismatch_fails(self) -> None:
+        backend = NativeFpgaBackend("unused")
+
+        class FakeClient:
+            def set_dio(self, pin: str, state: bool) -> str:
+                return "OK SET_DIO 1"
+
+            def get_dio(self, pin: str) -> bool:
+                return False
+
+        backend.client = FakeClient()  # type: ignore[assignment]
+
+        with self.assertRaisesRegex(NativeFpgaError, "did not latch high"):
+            backend.set_laser(True, "DIO1_P")
+
     def test_stream_frame_metadata(self) -> None:
         client_socket, server_socket = socket.socketpair()
         client = DiamondLevFpgaClient("unused")

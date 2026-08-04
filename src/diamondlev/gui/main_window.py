@@ -880,19 +880,47 @@ class LaserCommandWorker(QObject):
     finished = pyqtSignal(bool, bool, str, bool)
 
     @pyqtSlot(object, bool, bool)
-    def set_laser(self, rp_obj: object, state: bool, close_after: bool = False) -> None:
+    def set_laser(self, target: object, state: bool, close_after: bool = False) -> None:
+        main_backend: NativeFpgaBackend | None = (
+            target if isinstance(target, NativeFpgaBackend) else None
+        )
+        control: NativeFpgaBackend | None = None
         try:
-            if not isinstance(rp_obj, NativeFpgaBackend) or not rp_obj.is_connected:
-                self.finished.emit(False, state, "No connected native Red Pitaya server", close_after)
+            if isinstance(target, dict):
+                host = str(target["host"])
+                port = int(target["port"])
+                timeout_s = float(target.get("timeout_s", 1.0))
+            elif main_backend is not None:
+                host = main_backend.host
+                port = main_backend.port
+                timeout_s = main_backend.timeout_s
+            else:
+                self.finished.emit(False, state, "No native Red Pitaya target", close_after)
                 return
-            rp_obj.set_laser(state, LASER_ENABLE_PIN)
+
+            control = NativeFpgaBackend(host, port=port, timeout_s=timeout_s)
+            control.connect()
+            control.set_laser(state, LASER_ENABLE_PIN)
             if close_after:
-                rp_obj.close()
-            logger.info("native laser command state=%s close_after=%s", state, close_after)
+                if main_backend is not None:
+                    main_backend.close()
+                else:
+                    control.close()
+                    control = None
+            logger.info(
+                "native laser command state=%s close_after=%s host=%s port=%s",
+                state,
+                close_after,
+                host,
+                port,
+            )
             self.finished.emit(True, state, "OK", close_after)
         except Exception as exc:
             logger.exception("native laser command failed")
             self.finished.emit(False, state, str(exc), close_after)
+        finally:
+            if control is not None:
+                control.close()
 
 
 class LockInAcquisitionWorker(QObject):
@@ -3016,9 +3044,8 @@ class DiamondLevMainWindow(QMainWindow):
         if reply != QMessageBox.StandardButton.Yes:
             return
 
-        self.laser_on = True
-        self._sync_indicators()
-        self.update_laser_button_state()
+        self.laser_on_btn.setEnabled(False)
+        self.laser_off_btn.setEnabled(False)
         self.status_bar.setText(f"Laser ON requested via {LASER_ENABLE_PIN}")
         self.laser_command_requested.emit(self.rp, True, False)
 
@@ -3070,6 +3097,8 @@ class DiamondLevMainWindow(QMainWindow):
             self.status_bar.setText(f"Laser command failed: {message}")
             self.laser_on = not state
             self._sync_indicators()
+        self.laser_on_btn.setEnabled(True)
+        self.laser_off_btn.setEnabled(True)
         self.update_laser_button_state()
 
     def start_live_view(self) -> None:
