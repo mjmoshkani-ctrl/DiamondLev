@@ -36,6 +36,7 @@ from PyQt6.QtWidgets import (
     QWidget,
 )
 
+from diamondlev import APP_VERSION
 from diamondlev.analysis.fft import compute_fft, find_peak
 from diamondlev.fpga import NativeFpgaBackend, NativeFpgaError
 from diamondlev.fpga.registers import DEFAULT_MONITOR_PORT
@@ -52,6 +53,8 @@ ACQUISITION_STALL_S = 5.0
 MAX_TREND_POINTS = 20000
 MAX_LIVE_ROLLING_POINTS = 50000
 LASER_POWER_MW_PER_V = 2.50 / 0.460
+LIVE_PLOT_UPDATE_INTERVAL_S = 1.0 / 30.0
+MONITOR_PLOT_UPDATE_INTERVAL_S = 1.0 / 15.0
 
 
 logger = logging.getLogger("diamondlev")
@@ -370,6 +373,7 @@ class SpectrumProcessingWorker(QObject):
         # Packet timing used to estimate how many genuinely new samples are
         # present at the tail of each newest-chunk stream frame.
         self._last_packet_timestamp: float | None = None
+        self._last_stream_end_sample_index: int | None = None
         self._first_packet = True
         self._duplicate_samples_discarded = 0
         self._gap_events = 0
@@ -446,6 +450,7 @@ class SpectrumProcessingWorker(QObject):
         self.record_stride = 1
         self.armed = False
         self._last_packet_timestamp = None
+        self._last_stream_end_sample_index = None
         self._first_packet = True
         self._duplicate_samples_discarded = 0
         self._gap_events = 0
@@ -485,13 +490,18 @@ class SpectrumProcessingWorker(QObject):
             if frame_length <= 0:
                 return
 
-            new_count = self._new_sample_count(
+            new_count, gap_detected = self._new_sample_count(
+                data=data,
                 timestamp=timestamp,
                 fs=fs,
                 frame_length=frame_length,
             )
             if new_count <= 0:
                 return
+            if gap_detected:
+                self.ch1_chunks.clear()
+                self.ch2_chunks.clear()
+                self.collected_samples = 0
 
             if ch1.size:
                 self.ch1_chunks.append(ch1[-min(new_count, ch1.size):].copy())
@@ -516,34 +526,61 @@ class SpectrumProcessingWorker(QObject):
 
     def _new_sample_count(
         self,
+        data: dict[str, Any],
         timestamp: float,
         fs: float,
         frame_length: int,
-    ) -> int:
+    ) -> tuple[int, bool]:
+        end_sample_index = data.get("stream_end_sample_index")
+        if end_sample_index is not None:
+            try:
+                end_index = int(end_sample_index)
+            except (TypeError, ValueError):
+                end_index = None
+            if end_index is not None:
+                previous_end = self._last_stream_end_sample_index
+                self._last_stream_end_sample_index = end_index
+                self._last_packet_timestamp = timestamp
+                if self._first_packet or previous_end is None:
+                    self._first_packet = False
+                    return frame_length, False
+
+                estimated_new = end_index - previous_end
+                if estimated_new <= 0:
+                    self._duplicate_samples_discarded += frame_length
+                    return 0, False
+                if estimated_new < frame_length:
+                    self._duplicate_samples_discarded += frame_length - estimated_new
+                    return estimated_new, False
+                if estimated_new > frame_length:
+                    self._gap_events += 1
+                    return frame_length, True
+                return frame_length, False
+
         if self._first_packet or self._last_packet_timestamp is None:
             self._first_packet = False
             self._last_packet_timestamp = timestamp
-            return frame_length
+            return frame_length, False
 
         dt = timestamp - self._last_packet_timestamp
         self._last_packet_timestamp = timestamp
 
         if not np.isfinite(dt) or dt <= 0:
-            return 0
+            return 0, False
 
         estimated_new = max(1, int(round(dt * fs)))
 
         if estimated_new < frame_length:
             self._duplicate_samples_discarded += frame_length - estimated_new
-            return estimated_new
+            return estimated_new, False
 
         if estimated_new > frame_length:
             # The stream API cannot recover samples older than the current
             # newest frame. Mark the gap, but never duplicate the packet.
             self._gap_events += 1
-            return frame_length
+            return frame_length, True
 
-        return frame_length
+        return frame_length, False
 
     def _emit_completed_fft(self) -> None:
         if not np.isfinite(self.latest_fs) or self.latest_fs <= 0:
@@ -889,6 +926,7 @@ class LockInAcquisitionWorker(QObject):
             )
             backend.connect()
             self.status.emit("Lock-in acquisition running")
+            consecutive_errors = 0
             while not self._stop_event.is_set():
                 started = time.monotonic()
                 try:
@@ -909,9 +947,20 @@ class LockInAcquisitionWorker(QObject):
                     measurement["output_direct"] = str(
                         self.settings.get("output_direct", "off")
                     )
+                    consecutive_errors = 0
                     self.data_ready.emit(measurement)
                 except Exception as exc:
+                    consecutive_errors += 1
                     self.status.emit(f"Lock-in read error: {exc}")
+                    if consecutive_errors >= 3 and backend is not None:
+                        try:
+                            backend.recover_connection()
+                            self.status.emit("Lock-in acquisition reconnected")
+                            consecutive_errors = 0
+                        except Exception as reconnect_exc:
+                            self.status.emit(
+                                f"Lock-in reconnect failed: {reconnect_exc}"
+                            )
 
                 remaining = self.update_s - (time.monotonic() - started)
                 if remaining > 0:
@@ -1014,7 +1063,8 @@ class DiamondLevMainWindow(QMainWindow):
 
     def __init__(self) -> None:
         super().__init__()
-        self.setWindowTitle("DiamondLev")
+        self.setWindowTitle(f"DiamondLev {APP_VERSION}")
+        logger.info("DiamondLev startup version=%s", APP_VERSION)
         self.resize(1400, 900)
 
         self.rp: NativeFpgaBackend | None = None
@@ -1094,6 +1144,8 @@ class DiamondLevMainWindow(QMainWindow):
         self.trend_window_s = 1.0
         self.laser_monitor_window_s = 10.0
         self.acquisition_update_count = 0
+        self._last_live_plot_monotonic = 0.0
+        self._last_laser_monitor_plot_monotonic = 0.0
         self.trend_time: deque[float] = deque(maxlen=MAX_TREND_POINTS)
         self.lp11x_mean_values: deque[float] = deque(maxlen=MAX_TREND_POINTS)
         self.lp11x_rms_values: deque[float] = deque(maxlen=MAX_TREND_POINTS)
@@ -1112,6 +1164,7 @@ class DiamondLevMainWindow(QMainWindow):
         self.live_wave_time: deque[float] = deque(maxlen=MAX_LIVE_ROLLING_POINTS)
         self.live_wave_in1: deque[float] = deque(maxlen=MAX_LIVE_ROLLING_POINTS)
         self.live_wave_in2: deque[float] = deque(maxlen=MAX_LIVE_ROLLING_POINTS)
+        self.live_wave_last_sample_index: int | None = None
 
         self._build_ui()
         self._apply_style()
@@ -1241,7 +1294,7 @@ class DiamondLevMainWindow(QMainWindow):
             layout.addWidget(button)
 
         layout.addStretch()
-        self.system_label = QLabel("System idle\nv0.1")
+        self.system_label = QLabel(f"System idle\n{APP_VERSION}")
         self.system_label.setObjectName("systemLabel")
         layout.addWidget(self.system_label)
         self.nav_buttons[0].setChecked(True)
@@ -2498,11 +2551,11 @@ class DiamondLevMainWindow(QMainWindow):
         layout = QVBoxLayout(tab)
         layout.addWidget(self._settings_group("CSV Logging", [
             "One row is written per acquisition update.",
-            "Raw waveforms are not logged in v0.1.",
+            f"Raw waveforms are not logged in {APP_VERSION}.",
             "Columns: time, In1 mean/RMS, In2 mean/RMS, monitor PD, sample rate, laser state.",
         ]))
         layout.addWidget(self._settings_group("About", [
-            "DiamondLev v0.1 alpha",
+            f"DiamondLev {APP_VERSION}",
             "PyQt6 control GUI for a Red Pitaya based levitated diamond experiment.",
         ]))
         layout.addStretch()
@@ -2679,7 +2732,7 @@ class DiamondLevMainWindow(QMainWindow):
         self.connect_btn.setEnabled(True)
         if not ok:
             self._auto_connect_attempt += 1
-            self.system_label.setText("Connection fault\nv0.1")
+            self.system_label.setText(f"Connection fault\n{APP_VERSION}")
             self._sync_indicators(scpi_state="Offline")
 
             if (
@@ -2704,7 +2757,7 @@ class DiamondLevMainWindow(QMainWindow):
         self.rp = rp_obj if isinstance(rp_obj, NativeFpgaBackend) else None
         self.laser_on = False
         self.status_bar.setText(f"{message} | Laser OFF")
-        self.system_label.setText("System OK\nv0.1")
+        self.system_label.setText(f"System OK\n{APP_VERSION}")
         self._sync_indicators(scpi_state="Ready")
         self.update_laser_button_state()
         self.start_slow_monitor()
@@ -2748,7 +2801,7 @@ class DiamondLevMainWindow(QMainWindow):
             self.laser_command_requested.emit(self.rp, False, True)
         else:
             self.status_bar.setText("Disconnected | Laser OFF")
-            self.system_label.setText("System idle\nv0.1")
+            self.system_label.setText(f"System idle\n{APP_VERSION}")
             self._sync_indicators(scpi_state="Unknown")
             self.update_laser_button_state()
 
@@ -3005,7 +3058,7 @@ class DiamondLevMainWindow(QMainWindow):
             if close_after:
                 self.rp = None
                 self.status_bar.setText("Disconnected | Laser OFF")
-                self.system_label.setText("System idle\nv0.1")
+                self.system_label.setText(f"System idle\n{APP_VERSION}")
                 self._sync_indicators(scpi_state="Unknown")
             else:
                 self.status_bar.setText(
@@ -3082,6 +3135,14 @@ class DiamondLevMainWindow(QMainWindow):
             if stop_btn is not None:
                 stop_btn.setEnabled(running)
 
+    def _plot_interval_elapsed(self, attr_name: str, interval_s: float) -> bool:
+        now = time.monotonic()
+        last = float(getattr(self, attr_name, 0.0))
+        if now - last < interval_s:
+            return False
+        setattr(self, attr_name, now)
+        return True
+
     def handle_data(self, packet: dict[str, Any]) -> None:
         self.latest_ch1 = packet["ch1"]
         self.latest_ch2 = packet["ch2"]
@@ -3108,7 +3169,13 @@ class DiamondLevMainWindow(QMainWindow):
             monitor_pd_voltage,
             laser_power_mw,
         )
-        self._append_live_waveform_values(now, self.latest_ch1, self.latest_ch2, self.latest_fs)
+        self._append_live_waveform_values(
+            now,
+            self.latest_ch1,
+            self.latest_ch2,
+            self.latest_fs,
+            packet,
+        )
 
         self._sync_indicators(ch1_rms=lp11x_rms, ch2_rms=lp11y_rms)
         if self.spectrum_recording:
@@ -3135,9 +3202,23 @@ class DiamondLevMainWindow(QMainWindow):
             self.live_spectrum_frame_requested.emit(live_fft_packet)
         plot_t0 = time.perf_counter()
         self.acquisition_update_count += 1
-        if active_tab == "Live" and self.live_view_running:
+        if (
+            active_tab == "Live"
+            and self.live_view_running
+            and self._plot_interval_elapsed(
+                "_last_live_plot_monotonic",
+                LIVE_PLOT_UPDATE_INTERVAL_S,
+            )
+        ):
             self._update_trend_plots()
-        elif active_tab == "Laser Monitor" and self.laser_monitor_running:
+        elif (
+            active_tab == "Laser Monitor"
+            and self.laser_monitor_running
+            and self._plot_interval_elapsed(
+                "_last_laser_monitor_plot_monotonic",
+                MONITOR_PLOT_UPDATE_INTERVAL_S,
+            )
+        ):
             self._update_laser_monitor_plot()
         elif active_tab == "Scope" and self.scope_debug_running:
             packet_timestamp = float(packet.get("timestamp", 0.0))
@@ -3175,6 +3256,7 @@ class DiamondLevMainWindow(QMainWindow):
         ch1: np.ndarray,
         ch2: np.ndarray,
         fs: float,
+        packet: dict[str, Any],
     ) -> None:
         if not np.isfinite(fs) or fs <= 0:
             return
@@ -3184,24 +3266,52 @@ class DiamondLevMainWindow(QMainWindow):
 
         target_points_per_frame = max(64, MAX_LIVE_ROLLING_POINTS // 200)
         stride = max(1, int(np.ceil(n / target_points_per_frame)))
-        sample_count = int(np.ceil(n / stride))
-        sample_offsets = (np.arange(sample_count, dtype=float) * stride + (stride - 1) * 0.5)
-        t = frame_end_s - (n - 1 - np.minimum(sample_offsets, n - 1)) / fs
+        sample_positions = np.arange(0, n, stride, dtype=int)
+        sample_count = sample_positions.size
+
+        stream_end = packet.get("stream_end_sample_index")
+        stream_timing = stream_end is not None
+        if stream_timing:
+            try:
+                end_index = int(stream_end)
+            except (TypeError, ValueError):
+                stream_timing = False
+
+        if stream_timing:
+            frame_start_index = end_index - n + 1
+            sample_indices = frame_start_index + sample_positions
+            t = sample_indices.astype(float) / fs
+        else:
+            sample_offsets = sample_positions.astype(float) + (stride - 1) * 0.5
+            t = frame_end_s - (n - 1 - np.minimum(sample_offsets, n - 1)) / fs
 
         ch1_plot = self._resample_channel_for_live(ch1, n, stride)
         ch2_plot = self._resample_channel_for_live(ch2, n, stride)
 
-        # READ_STREAM returns the newest block each GUI update. At low sample rates
-        # the new block can overlap strongly with the previous displayed block.
-        # Appending the whole block makes time go backwards, and pyqtgraph draws
-        # diagonal lines between unrelated blocks. Keep only samples newer than
-        # the last plotted sample so the rolling waveform remains monotonic.
-        if self.live_wave_time:
+        if stream_timing:
+            last_index = self.live_wave_last_sample_index
+            if last_index is not None:
+                keep = sample_indices > last_index
+                if not np.any(keep):
+                    return
+                first_kept_index = int(sample_indices[keep][0])
+                if first_kept_index > last_index + stride * 2:
+                    gap_t = (last_index + stride) / fs
+                    self.live_wave_time.append(float(gap_t))
+                    self.live_wave_in1.append(np.nan)
+                    self.live_wave_in2.append(np.nan)
+                t = t[keep]
+                sample_indices = sample_indices[keep]
+                ch1_plot = ch1_plot[:sample_count][keep]
+                ch2_plot = ch2_plot[:sample_count][keep]
+            self.live_wave_last_sample_index = int(sample_indices[-1])
+        elif self.live_wave_time:
             last_t = float(self.live_wave_time[-1])
             if frame_end_s < last_t:
                 self.live_wave_time.clear()
                 self.live_wave_in1.clear()
                 self.live_wave_in2.clear()
+                self.live_wave_last_sample_index = None
             else:
                 min_step_s = 0.5 * stride / fs
                 keep = t > (last_t + min_step_s)
@@ -3316,7 +3426,15 @@ class DiamondLevMainWindow(QMainWindow):
                 wave["in2"] if show_y else np.array([], dtype=float),
                 monitor["ain0"] if show_pd else np.array([], dtype=float),
             )
-            self._scale_plot(self.trend_plot, t, values, minimum_span=0.05, floor_zero=False)
+            x_axis = t if t.size else monitor["t"]
+            self._scale_plot(
+                self.trend_plot,
+                x_axis,
+                values,
+                minimum_span=0.05,
+                floor_zero=False,
+                window_s=self.trend_window_s,
+            )
             return
 
         data = self._trend_arrays()
@@ -3334,7 +3452,13 @@ class DiamondLevMainWindow(QMainWindow):
             monitor["laser_power"] if show_pd else np.array([], dtype=float),
         )
         x_axis = t if t.size else monitor["t"]
-        self._scale_plot(self.trend_plot, x_axis, values, minimum_span=0.05)
+        self._scale_plot(
+            self.trend_plot,
+            x_axis,
+            values,
+            minimum_span=0.05,
+            window_s=self.trend_window_s,
+        )
 
     def _update_laser_monitor_plot(self) -> None:
         data = self._ain_monitor_arrays(self.laser_monitor_window_s)
@@ -3342,11 +3466,23 @@ class DiamondLevMainWindow(QMainWindow):
 
         self.laser_power_monitor_curve.setData(t, data["laser_power"])
         power_values = self._finite_plot_values(data["laser_power"])
-        self._scale_plot(self.laser_monitor_plot, t, power_values, minimum_span=0.5)
+        self._scale_plot(
+            self.laser_monitor_plot,
+            t,
+            power_values,
+            minimum_span=0.5,
+            window_s=self.laser_monitor_window_s,
+        )
 
         self.ain0_raw_curve.setData(t, data["ain0"])
         ain_values = self._finite_plot_values(data["ain0"])
-        self._scale_plot(self.ain0_raw_plot, t, ain_values, minimum_span=0.5)
+        self._scale_plot(
+            self.ain0_raw_plot,
+            t,
+            ain_values,
+            minimum_span=0.5,
+            window_s=self.laser_monitor_window_s,
+        )
 
     def _scope_trigger_crossing(self) -> float | None:
         """Return the selected trigger crossing in sample coordinates.
@@ -3688,8 +3824,9 @@ class DiamondLevMainWindow(QMainWindow):
         y: np.ndarray,
         minimum_span: float,
         floor_zero: bool = False,
+        window_s: float | None = None,
     ) -> None:
-        plot.setXRange(0, self.trend_window_s, padding=0)
+        plot.setXRange(0, self.trend_window_s if window_s is None else window_s, padding=0)
         if y.size:
             ymin, ymax = self._robust_limits(y, minimum_span=minimum_span)
             if floor_zero and np.nanmin(y) >= 0:
@@ -3725,6 +3862,7 @@ class DiamondLevMainWindow(QMainWindow):
         self.live_wave_time.clear()
         self.live_wave_in1.clear()
         self.live_wave_in2.clear()
+        self.live_wave_last_sample_index = None
         self.ain_monitor_time.clear()
         self.ain0_monitor_values.clear()
         self.laser_power_monitor_values.clear()

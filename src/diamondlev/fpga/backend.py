@@ -42,6 +42,9 @@ class NativeFpgaBackend:
         self.stream_running = False
         self.stream_decimation: int | None = None
         self.stream_channels: int | None = None
+        self.last_stream_start_sample_index: int | None = None
+        self.last_stream_end_sample_index: int | None = None
+        self.last_stream_frame_length: int = 0
         self.trigger_source = "immediately"
         self.trigger_level_v = 0.0
         self.trigger_mode = "auto"
@@ -81,6 +84,18 @@ class NativeFpgaBackend:
         finally:
             self.stream_running = False
             self.client.close()
+
+    def recover_connection(self) -> None:
+        """Reconnect after a transient native-server or TCP failure."""
+        logger.info("native fpga recovery reconnect host=%s port=%s", self.host, self.port)
+        self.stream_running = False
+        self.stream_decimation = None
+        self.stream_channels = None
+        self.last_stream_start_sample_index = None
+        self.last_stream_end_sample_index = None
+        self.last_stream_frame_length = 0
+        self.client.close()
+        self.connect()
 
     def identify(self) -> str:
         if self.client.is_connected:
@@ -134,6 +149,9 @@ class NativeFpgaBackend:
                 if self.stream_running:
                     self.client.stop_stream()
                     self.stream_running = False
+                self.last_stream_start_sample_index = None
+                self.last_stream_end_sample_index = None
+                self.last_stream_frame_length = 0
                 ch1, ch2 = self.client.read_triggered_scope(
                     decimation=decimation,
                     length=self.stream_chunk_length,
@@ -147,10 +165,14 @@ class NativeFpgaBackend:
                 mode = f"triggered:{self.trigger_mode}"
             else:
                 self._ensure_stream(decimation=decimation, channels=channels)
-                ch1, ch2 = self.client.read_stream(
+                frame = self.client.read_stream_frame(
                     chunk_length=self.stream_chunk_length,
                     channels=channels,
                 )
+                ch1, ch2 = frame.ch1, frame.ch2
+                self.last_stream_start_sample_index = frame.start_sample_index
+                self.last_stream_end_sample_index = frame.end_sample_index
+                self.last_stream_frame_length = frame.frame_length
                 mode = "stream"
 
             logger.debug(
@@ -165,6 +187,9 @@ class NativeFpgaBackend:
             return ch1, ch2
         except Exception as exc:
             logger.exception("native fpga read_fast failed")
+            self.stream_running = False
+            self.stream_decimation = None
+            self.stream_channels = None
             raise NativeFpgaError(
                 f"Native FPGA acquisition failed: {exc}"
             ) from exc

@@ -18,7 +18,7 @@ def main() -> int:
     parser = argparse.ArgumentParser()
     parser.add_argument("--host", default="169.254.101.38")
     parser.add_argument("--port", type=int, default=2224)
-    parser.add_argument("--bind", default="169.254.107.17")
+    parser.add_argument("--bind", default="")
     parser.add_argument("--input", type=int, choices=(1, 2), default=2)
     parser.add_argument("--frequency", type=float, default=60.0)
     parser.add_argument("--duration", type=float, default=15.0)

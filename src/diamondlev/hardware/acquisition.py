@@ -140,6 +140,15 @@ class AcquisitionWorker(QObject):
                     timestamp = time.time()
                     fs = 125e6 / self.settings.decimation
                     dt_acq = time.time() - t0
+                    stream_start = getattr(
+                        self.rp, "last_stream_start_sample_index", None
+                    )
+                    stream_end = getattr(
+                        self.rp, "last_stream_end_sample_index", None
+                    )
+                    stream_length = getattr(
+                        self.rp, "last_stream_frame_length", max(ch1.size, ch2.size)
+                    )
                     self.data_ready.emit(
                         {
                             "timestamp": timestamp,
@@ -155,6 +164,9 @@ class AcquisitionWorker(QObject):
                             "trigger_mode": self.settings.scope_trigger_mode,
                             "trigger_level_v": self.settings.scope_trigger_level_v,
                             "pretrigger": self.settings.scope_pretrigger,
+                            "stream_start_sample_index": stream_start,
+                            "stream_end_sample_index": stream_end,
+                            "stream_frame_length": stream_length,
                         }
                     )
                     logger.debug(
@@ -170,6 +182,18 @@ class AcquisitionWorker(QObject):
                 except Exception as exc:
                     self.status.emit(f"Acquisition error: {exc}")
                     logger.exception("acquisition worker exception")
+                    if hasattr(self.rp, "recover_connection"):
+                        try:
+                            self.rp.recover_connection()
+                            self.status.emit("Native acquisition reconnected")
+                        except Exception as reconnect_exc:
+                            self.status.emit(
+                                f"Native acquisition reconnect failed: {reconnect_exc}"
+                            )
+                            logger.warning(
+                                "native acquisition reconnect failed: %s",
+                                reconnect_exc,
+                            )
 
                 elapsed = time.time() - t0
                 wait_s = max(0.0, (self.settings.update_ms / 1000.0) - elapsed)

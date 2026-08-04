@@ -29,6 +29,13 @@
  *   length     uint32    samples per enabled channel, little endian
  *   channels   uint32    channel bitmask, bit0=IN1, bit1=IN2
  *   payload    float32   channel-major samples: IN1, then IN2
+ *
+ * Stream frame:
+ *   magic      4 bytes   "DLS1"
+ *   length     uint32    samples per enabled channel, little endian
+ *   channels   uint32    channel bitmask, bit0=IN1, bit1=IN2
+ *   end_index  uint64    continuous decimated FPGA sample index of last sample
+ *   payload    float32   channel-major samples: IN1, then IN2
  */
 
 #define _GNU_SOURCE
@@ -37,6 +44,7 @@
 #include <errno.h>
 #include <fcntl.h>
 #include <netinet/in.h>
+#include <netinet/tcp.h>
 #include <pthread.h>
 #include <signal.h>
 #include <stdbool.h>
@@ -46,6 +54,7 @@
 #include <string.h>
 #include <sys/mman.h>
 #include <sys/socket.h>
+#include <sys/time.h>
 #include <time.h>
 #include <unistd.h>
 
@@ -62,6 +71,8 @@
 #define DLV_SCOPE_MAX_LENGTH 16384u
 #define DLV_ADC_CLOCK_HZ 125000000.0
 #define DLV_MAGIC "DLV1"
+#define DLV_STREAM_MAGIC "DLS1"
+#define DLV_CLIENT_TIMEOUT_S 10
 
 #define SCOPE_BASE_ADDR 0x40100000u
 #define SCOPE_MAP_SIZE  0x00030000u
@@ -172,7 +183,7 @@ static void handle_signal(int signum) {
 static int write_all(int fd, const void *buffer, size_t length) {
     const unsigned char *ptr = (const unsigned char *)buffer;
     while (length > 0) {
-        ssize_t written = send(fd, ptr, length, 0);
+        ssize_t written = send(fd, ptr, length, MSG_NOSIGNAL);
         if (written < 0) {
             if (errno == EINTR) continue;
             return -1;
@@ -186,6 +197,18 @@ static int write_all(int fd, const void *buffer, size_t length) {
 
 static int write_text(int fd, const char *text) {
     return write_all(fd, text, strlen(text));
+}
+
+static void configure_client_socket(int fd) {
+    int yes = 1;
+    struct timeval timeout;
+    timeout.tv_sec = DLV_CLIENT_TIMEOUT_S;
+    timeout.tv_usec = 0;
+
+    setsockopt(fd, SOL_SOCKET, SO_KEEPALIVE, &yes, sizeof(yes));
+    setsockopt(fd, IPPROTO_TCP, TCP_NODELAY, &yes, sizeof(yes));
+    setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &timeout, sizeof(timeout));
+    setsockopt(fd, SOL_SOCKET, SO_SNDTIMEO, &timeout, sizeof(timeout));
 }
 
 static int read_line(int fd, char *buffer, size_t capacity) {
@@ -303,6 +326,26 @@ static int send_scope_frame(int fd, const float *ch1, const float *ch2, uint32_t
     memcpy(header, DLV_MAGIC, 4);
     memcpy(header + 4, &length, sizeof(uint32_t));
     memcpy(header + 8, &channels, sizeof(uint32_t));
+
+    if (write_all(fd, header, sizeof(header)) < 0) return -1;
+    if ((channels & 0x1u) && write_all(fd, ch1, sizeof(float) * length) < 0) return -1;
+    if ((channels & 0x2u) && write_all(fd, ch2, sizeof(float) * length) < 0) return -1;
+    return 0;
+}
+
+static int send_stream_frame(
+    int fd,
+    const float *ch1,
+    const float *ch2,
+    uint32_t length,
+    uint32_t channels,
+    uint64_t end_sample_index
+) {
+    unsigned char header[20];
+    memcpy(header, DLV_STREAM_MAGIC, 4);
+    memcpy(header + 4, &length, sizeof(uint32_t));
+    memcpy(header + 8, &channels, sizeof(uint32_t));
+    memcpy(header + 12, &end_sample_index, sizeof(uint64_t));
 
     if (write_all(fd, header, sizeof(header)) < 0) return -1;
     if ((channels & 0x1u) && write_all(fd, ch1, sizeof(float) * length) < 0) return -1;
@@ -801,9 +844,10 @@ static int handle_read_stream(int fd, const char *args) {
         return write_text(fd, "ERR out of memory\n");
     }
 
+    uint64_t end_sample_index = 0u;
     pthread_mutex_lock(&g_hw_mutex);
     int rc = read_stream(
-        chunk_length, channels, ch1, ch2, NULL, error, sizeof(error)
+        chunk_length, channels, ch1, ch2, &end_sample_index, error, sizeof(error)
     );
     pthread_mutex_unlock(&g_hw_mutex);
 
@@ -814,7 +858,7 @@ static int handle_read_stream(int fd, const char *args) {
         return write_text(fd, message);
     }
 
-    rc = send_scope_frame(fd, ch1, ch2, chunk_length, channels);
+    rc = send_stream_frame(fd, ch1, ch2, chunk_length, channels, end_sample_index);
     free(ch1); free(ch2);
     return rc;
 }
@@ -1480,6 +1524,7 @@ int main(int argc, char **argv) {
 
     signal(SIGINT, handle_signal);
     signal(SIGTERM, handle_signal);
+    signal(SIGPIPE, SIG_IGN);
 
     /*
      * Boot-safe startup:
@@ -1545,6 +1590,7 @@ int main(int argc, char **argv) {
             if (g_running) perror("accept");
             break;
         }
+        configure_client_socket(client_fd);
 
         struct client_context *ctx = (struct client_context *)calloc(1, sizeof(struct client_context));
         if (ctx == NULL) {

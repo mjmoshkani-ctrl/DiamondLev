@@ -36,10 +36,10 @@ $env:DIAMONDLEV_PORT = "2223"
 python diamond_redpitaya_gui.py
 ```
 
-For the configured board at `169.254.101.38`, the client automatically binds
-the dedicated PC interface `169.254.107.17` and retries transient connections.
-`DIAMONDLEV_BIND_HOST` remains available as an override if the adapter address
-changes.
+For the configured board at `169.254.101.38`, the client lets Windows choose
+the active direct-cable Ethernet interface and retries transient connections.
+`DIAMONDLEV_BIND_HOST` remains available as an optional override for unusual
+multi-adapter setups, but it is not needed for the normal LAN-cable connection.
 
 Lock-in OUT1/OUT2 selections choose the phase-reference channel; they do not
 route the measured X/Y result to a DAC. The server derives lock-in timing from

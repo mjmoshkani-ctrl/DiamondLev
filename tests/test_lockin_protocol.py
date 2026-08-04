@@ -14,6 +14,35 @@ from diamondlev.fpga.diamondlev_client import DiamondLevFpgaClient  # noqa: E402
 
 
 class LockInProtocolTests(unittest.TestCase):
+    def test_stream_frame_metadata(self) -> None:
+        client_socket, server_socket = socket.socketpair()
+        client = DiamondLevFpgaClient("unused")
+        client.sock = client_socket
+        payload = struct.pack("<4f", 1.0, 2.0, -1.0, -2.0)
+        response = struct.pack("<4sIIQ", b"DLS1", 2, 3, 101) + payload
+
+        def serve() -> None:
+            request = b""
+            while not request.endswith(b"\n"):
+                request += server_socket.recv(256)
+            self.assertEqual(request, b"READ_STREAM 2 3\n")
+            server_socket.sendall(response)
+            server_socket.close()
+
+        thread = threading.Thread(target=serve)
+        thread.start()
+        try:
+            frame = client.read_stream_frame(chunk_length=2, channels=3)
+        finally:
+            client.close()
+            thread.join(timeout=1.0)
+
+        self.assertEqual(frame.start_sample_index, 100)
+        self.assertEqual(frame.end_sample_index, 101)
+        self.assertEqual(frame.frame_length, 2)
+        self.assertEqual(frame.ch1.tolist(), [1.0, 2.0])
+        self.assertEqual(frame.ch2.tolist(), [-1.0, -2.0])
+
     def test_binary_lockin_result(self) -> None:
         client_socket, server_socket = socket.socketpair()
         client = DiamondLevFpgaClient("unused")
