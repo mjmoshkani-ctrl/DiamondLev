@@ -16,10 +16,13 @@
  *   START_STREAM decimation channels chunk_length
  *   STOP_STREAM
  *   READ_STREAM chunk_length channels
+ *   READ_STREAM_META chunk_length channels
+ *   READ_STREAM_NEXT max_length channels
  *   READ_FFT length channels window
  *   READ_LOCKIN input frequency_hz bandwidth_hz phase_deg gain [reference] [cycles]
  *   SET_ASG output waveform frequency_hz amplitude_v offset_v phase_deg
  *   STOP_ASG output
+ *   SAFE_SHUTDOWN
  *   SET_DIO pin state
  *   GET_DIO pin
  *   GET_AIN channel -> "AINn volts raw=count"
@@ -29,6 +32,13 @@
  *   length     uint32    samples per enabled channel, little endian
  *   channels   uint32    channel bitmask, bit0=IN1, bit1=IN2
  *   payload    float32   channel-major samples: IN1, then IN2
+ *
+ * Stream frame:
+ *   magic      4 bytes   "DLS1"
+ *   length     uint32    samples per enabled channel, little endian
+ *   channels   uint32    channel bitmask, bit0=IN1, bit1=IN2
+ *   end_index  uint64    continuous decimated FPGA sample index of last sample
+ *   payload    float32   channel-major samples: IN1, then IN2
  */
 
 #define _GNU_SOURCE
@@ -37,6 +47,7 @@
 #include <errno.h>
 #include <fcntl.h>
 #include <netinet/in.h>
+#include <netinet/tcp.h>
 #include <pthread.h>
 #include <signal.h>
 #include <stdbool.h>
@@ -46,6 +57,7 @@
 #include <string.h>
 #include <sys/mman.h>
 #include <sys/socket.h>
+#include <sys/time.h>
 #include <time.h>
 #include <unistd.h>
 
@@ -57,11 +69,14 @@
 #include <rp.h>
 
 #define DLV_DEFAULT_PORT 2222
+#define DLV_SERVER_VERSION "0.4.1"
 #define DLV_MAX_LINE 256
 #define DLV_SCOPE_LEN 16384u
 #define DLV_SCOPE_MAX_LENGTH 16384u
 #define DLV_ADC_CLOCK_HZ 125000000.0
 #define DLV_MAGIC "DLV1"
+#define DLV_STREAM_MAGIC "DLS1"
+#define DLV_CLIENT_TIMEOUT_S 10
 
 #define SCOPE_BASE_ADDR 0x40100000u
 #define SCOPE_MAP_SIZE  0x00030000u
@@ -172,7 +187,7 @@ static void handle_signal(int signum) {
 static int write_all(int fd, const void *buffer, size_t length) {
     const unsigned char *ptr = (const unsigned char *)buffer;
     while (length > 0) {
-        ssize_t written = send(fd, ptr, length, 0);
+        ssize_t written = send(fd, ptr, length, MSG_NOSIGNAL);
         if (written < 0) {
             if (errno == EINTR) continue;
             return -1;
@@ -186,6 +201,18 @@ static int write_all(int fd, const void *buffer, size_t length) {
 
 static int write_text(int fd, const char *text) {
     return write_all(fd, text, strlen(text));
+}
+
+static void configure_client_socket(int fd) {
+    int yes = 1;
+    struct timeval timeout;
+    timeout.tv_sec = DLV_CLIENT_TIMEOUT_S;
+    timeout.tv_usec = 0;
+
+    setsockopt(fd, SOL_SOCKET, SO_KEEPALIVE, &yes, sizeof(yes));
+    setsockopt(fd, IPPROTO_TCP, TCP_NODELAY, &yes, sizeof(yes));
+    setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &timeout, sizeof(timeout));
+    setsockopt(fd, SOL_SOCKET, SO_SNDTIMEO, &timeout, sizeof(timeout));
 }
 
 static int read_line(int fd, char *buffer, size_t capacity) {
@@ -303,6 +330,26 @@ static int send_scope_frame(int fd, const float *ch1, const float *ch2, uint32_t
     memcpy(header, DLV_MAGIC, 4);
     memcpy(header + 4, &length, sizeof(uint32_t));
     memcpy(header + 8, &channels, sizeof(uint32_t));
+
+    if (write_all(fd, header, sizeof(header)) < 0) return -1;
+    if ((channels & 0x1u) && write_all(fd, ch1, sizeof(float) * length) < 0) return -1;
+    if ((channels & 0x2u) && write_all(fd, ch2, sizeof(float) * length) < 0) return -1;
+    return 0;
+}
+
+static int send_stream_frame(
+    int fd,
+    const float *ch1,
+    const float *ch2,
+    uint32_t length,
+    uint32_t channels,
+    uint64_t end_sample_index
+) {
+    unsigned char header[20];
+    memcpy(header, DLV_STREAM_MAGIC, 4);
+    memcpy(header + 4, &length, sizeof(uint32_t));
+    memcpy(header + 8, &channels, sizeof(uint32_t));
+    memcpy(header + 12, &end_sample_index, sizeof(uint64_t));
 
     if (write_all(fd, header, sizeof(header)) < 0) return -1;
     if ((channels & 0x1u) && write_all(fd, ch1, sizeof(float) * length) < 0) return -1;
@@ -783,7 +830,80 @@ static int handle_stop_stream(int fd) {
     return write_text(fd, "OK STOP_STREAM\n");
 }
 
-static int handle_read_stream(int fd, const char *args) {
+/* Return only samples produced since this connection's previous request.
+ * The cursor is per TCP client, while the FPGA stream itself remains shared.
+ * If the client falls more than max_length samples behind, the returned end
+ * index lets the PC report the exact unrecoverable count instead of silently
+ * joining discontinuous data. */
+static int handle_read_stream_next(
+    int fd,
+    const char *args,
+    uint64_t *client_end_sample_index,
+    bool *client_cursor_valid
+) {
+    uint32_t max_length = 2048u, channels = 3u;
+    if (sscanf(args, "%u %u", &max_length, &channels) != 2) {
+        return write_text(fd, "ERR usage: READ_STREAM_NEXT max_length channels\n");
+    }
+    max_length = clamp_u32(max_length, 1u, DLV_SCOPE_MAX_LENGTH);
+    channels &= 0x3u;
+    if (channels == 0u) return write_text(fd, "ERR no channels selected\n");
+
+    float *ch1 = (float *)calloc(max_length, sizeof(float));
+    float *ch2 = (float *)calloc(max_length, sizeof(float));
+    if (!ch1 || !ch2) {
+        free(ch1); free(ch2);
+        return write_text(fd, "ERR out of memory\n");
+    }
+
+    pthread_mutex_lock(&g_hw_mutex);
+    if (!g_stream.running || g_scope == NULL) {
+        pthread_mutex_unlock(&g_hw_mutex);
+        free(ch1); free(ch2);
+        return write_text(fd, "ERR stream is not running\n");
+    }
+
+    const uint32_t write_ptr =
+        scope_read(SCOPE_REG_WRITE_PTR_CUR) % DLV_SCOPE_LEN;
+    const uint64_t end_sample_index = update_stream_sample_counter(write_ptr);
+    uint64_t available = 0u;
+    if (*client_cursor_valid && end_sample_index >= *client_end_sample_index) {
+        available = end_sample_index - *client_end_sample_index;
+    } else if (!*client_cursor_valid) {
+        /* First request on an already-running connection: return the newest
+         * bounded snapshot. START_STREAM initializes the cursor explicitly. */
+        available = std::min(
+            end_sample_index + 1u, (uint64_t)DLV_SCOPE_LEN
+        );
+    } else {
+        /* A different client restarted the global stream epoch. */
+        available = std::min(
+            end_sample_index + 1u, (uint64_t)DLV_SCOPE_LEN
+        );
+    }
+
+    const uint32_t length = (uint32_t)std::min(
+        available, (uint64_t)max_length
+    );
+    const uint32_t first =
+        (write_ptr + 1u + DLV_SCOPE_LEN - length) % DLV_SCOPE_LEN;
+    for (uint32_t i = 0; i < length; ++i) {
+        const uint32_t src = (first + i) % DLV_SCOPE_LEN;
+        if (channels & 0x1u) ch1[i] = scope_read_sample_v(SCOPE_BUF_CH1, src);
+        if (channels & 0x2u) ch2[i] = scope_read_sample_v(SCOPE_BUF_CH2, src);
+    }
+    *client_end_sample_index = end_sample_index;
+    *client_cursor_valid = true;
+    pthread_mutex_unlock(&g_hw_mutex);
+
+    const int rc = send_stream_frame(
+        fd, ch1, ch2, length, channels, end_sample_index
+    );
+    free(ch1); free(ch2);
+    return rc;
+}
+
+static int handle_read_stream(int fd, const char *args, bool include_metadata) {
     uint32_t chunk_length = 2048, channels = 3;
     char error[256];
 
@@ -801,9 +921,10 @@ static int handle_read_stream(int fd, const char *args) {
         return write_text(fd, "ERR out of memory\n");
     }
 
+    uint64_t end_sample_index = 0u;
     pthread_mutex_lock(&g_hw_mutex);
     int rc = read_stream(
-        chunk_length, channels, ch1, ch2, NULL, error, sizeof(error)
+        chunk_length, channels, ch1, ch2, &end_sample_index, error, sizeof(error)
     );
     pthread_mutex_unlock(&g_hw_mutex);
 
@@ -814,7 +935,15 @@ static int handle_read_stream(int fd, const char *args) {
         return write_text(fd, message);
     }
 
-    rc = send_scope_frame(fd, ch1, ch2, chunk_length, channels);
+    if (include_metadata) {
+        rc = send_stream_frame(
+            fd, ch1, ch2, chunk_length, channels, end_sample_index
+        );
+    } else {
+        /* Preserve the original DLV1 response for v0.2 and other legacy
+         * clients.  New clients explicitly request READ_STREAM_META. */
+        rc = send_scope_frame(fd, ch1, ch2, chunk_length, channels);
+    }
     free(ch1); free(ch2);
     return rc;
 }
@@ -1057,15 +1186,44 @@ static int handle_read_lockin(int fd, const char *args) {
     }
 
     const double sample_rate_hz = DLV_ADC_CLOCK_HZ / (double)g_stream.decimation;
-    if (frequency_hz >= sample_rate_hz * 0.5) {
+    double reference_frequency_hz = frequency_hz;
+    double phase_origin_deg = reference_phase_deg;
+    uint64_t reference_origin_sample = 0u;
+    uint32_t timing_flags = 0x1u; /* FPGA scope sample-counter timebase. */
+    int asg_index = -1;
+    if (strcmp(reference_source, "internal") == 0) {
+        asg_index = -1;
+    } else if (strcmp(reference_source, "out1") == 0) {
+        asg_index = 0;
+    } else if (strcmp(reference_source, "out2") == 0) {
+        asg_index = 1;
+    } else {
+        pthread_mutex_unlock(&g_hw_mutex);
+        return write_text(fd, "ERR lock-in reference must be internal, out1, or out2\n");
+    }
+    if (asg_index >= 0) {
+        if (!g_asg[asg_index].running) {
+            pthread_mutex_unlock(&g_hw_mutex);
+            return write_text(fd, "ERR selected lock-in ASG reference is not running\n");
+        }
+        reference_frequency_hz = g_asg[asg_index].frequency_hz;
+        phase_origin_deg += g_asg[asg_index].phase_deg;
+        if (g_asg[asg_index].sample_origin_valid) {
+            reference_origin_sample = g_asg[asg_index].start_sample;
+            timing_flags |= 0x2u; /* Referenced to an active ASG channel. */
+        }
+    }
+
+    if (reference_frequency_hz >= sample_rate_hz * 0.5) {
         pthread_mutex_unlock(&g_hw_mutex);
         return write_text(fd, "ERR lock-in frequency must be below Nyquist\n");
     }
 
-    const double integration_s = std::max(
-        integration_cycles / frequency_hz,
-        1.0 / bandwidth_hz
-    );
+    const double coherent_cycles = ceil(std::max(
+        integration_cycles,
+        reference_frequency_hz / bandwidth_hz
+    ));
+    const double integration_s = coherent_cycles / reference_frequency_hz;
     uint32_t length = (uint32_t)llround(integration_s * sample_rate_hz);
     length = clamp_u32(length, 256u, DLV_SCOPE_LEN);
     float *ch1 = (float *)calloc(length, sizeof(float));
@@ -1083,21 +1241,6 @@ static int handle_read_lockin(int fd, const char *args) {
         length, channels, ch1, ch2, &end_sample_index, error, sizeof(error)
     );
 
-    double reference_frequency_hz = frequency_hz;
-    double phase_origin_deg = reference_phase_deg;
-    uint64_t reference_origin_sample = 0u;
-    uint32_t timing_flags = 0x1u; /* FPGA scope sample-counter timebase. */
-    int asg_index = -1;
-    if (strcmp(reference_source, "out1") == 0) asg_index = 0;
-    else if (strcmp(reference_source, "out2") == 0) asg_index = 1;
-    if (asg_index >= 0 && g_asg[asg_index].running) {
-        reference_frequency_hz = g_asg[asg_index].frequency_hz;
-        phase_origin_deg += g_asg[asg_index].phase_deg;
-        if (g_asg[asg_index].sample_origin_valid) {
-            reference_origin_sample = g_asg[asg_index].start_sample;
-            timing_flags |= 0x2u; /* Referenced to an active ASG channel. */
-        }
-    }
     pthread_mutex_unlock(&g_hw_mutex);
     if (rc != 0) {
         char message[320];
@@ -1278,6 +1421,37 @@ static int handle_stop_asg(int fd, const char *args) {
     return write_text(fd, "OK STOP_ASG\n");
 }
 
+static int safe_shutdown_hardware(void) {
+    int ok = 1;
+    pthread_mutex_lock(&g_hw_mutex);
+    if (g_scope != NULL) {
+        scope_set_bit(SCOPE_REG_CTRL, CTRL_TRIGGER_ARMED_BIT, false);
+        scope_write(SCOPE_REG_TRIGGER_SOURCE, TRIG_OFF);
+    }
+    g_stream.running = 0;
+    g_stream.timing_valid = 0;
+
+    ok &= (rp_GenAmp(RP_CH_1, 0.0f) == RP_OK);
+    ok &= (rp_GenAmp(RP_CH_2, 0.0f) == RP_OK);
+    ok &= (rp_GenOutDisable(RP_CH_1) == RP_OK);
+    ok &= (rp_GenOutDisable(RP_CH_2) == RP_OK);
+    g_asg[0].running = 0;
+    g_asg[1].running = 0;
+
+    ok &= (rp_DpinSetDirection(RP_DIO1_P, RP_OUT) == RP_OK);
+    ok &= (rp_DpinSetState(RP_DIO1_P, RP_LOW) == RP_OK);
+    pthread_mutex_unlock(&g_hw_mutex);
+    LOG("SAFE_SHUTDOWN stream=stopped out1=off out2=off DIO1_P=low");
+    return ok ? 0 : -1;
+}
+
+static int handle_safe_shutdown(int fd) {
+    if (safe_shutdown_hardware() != 0) {
+        return write_text(fd, "ERR safe shutdown hardware command failed\n");
+    }
+    return write_text(fd, "OK SAFE_SHUTDOWN\n");
+}
+
 static int parse_dio_pin(const char *name, rp_dpin_t *pin) {
     if (pin == NULL || name == NULL) return -1;
     if (strcmp(name, "DIO0_P") == 0) { *pin = RP_DIO0_P; return 0; }
@@ -1392,6 +1566,56 @@ static int handle_get_ain(int fd, const char *args) {
     return write_text(fd, message);
 }
 
+static int handle_get_ain_stats(int fd, const char *args) {
+    char channel_name[32];
+    unsigned int channel = 0;
+    uint32_t samples = 64u;
+    uint32_t interval_us = 312u;
+
+    if (sscanf(args, "%31s %u %u", channel_name, &samples, &interval_us) < 1) {
+        return write_text(fd, "ERR usage: GET_AIN_STATS channel [samples] [interval_us]\n");
+    }
+    if (parse_ain_channel(channel_name, &channel) != 0) {
+        return write_text(fd, "ERR unknown AIN channel\n");
+    }
+    samples = clamp_u32(samples, 1u, 256u);
+    interval_us = clamp_u32(interval_us, 0u, 10000u);
+
+    double sum = 0.0;
+    float minimum = INFINITY;
+    float maximum = -INFINITY;
+    for (uint32_t i = 0; i < samples; ++i) {
+        float value = 0.0f;
+        uint32_t raw = 0u;
+        pthread_mutex_lock(&g_hw_mutex);
+        int rc = rp_AIpinGetValue(channel, &value, &raw);
+        pthread_mutex_unlock(&g_hw_mutex);
+        if (rc != RP_OK) {
+            char message[128];
+            snprintf(message, sizeof(message), "ERR GET_AIN_STATS failed channel=%u rc=%d\n", channel, rc);
+            return write_text(fd, message);
+        }
+        sum += (double)value;
+        minimum = std::min(minimum, value);
+        maximum = std::max(maximum, value);
+        if (i + 1u < samples && interval_us > 0u) usleep(interval_us);
+    }
+
+    char message[192];
+    snprintf(
+        message,
+        sizeof(message),
+        "AIN_STATS %u %.9g %.9g %.9g samples=%u interval_us=%u\n",
+        channel,
+        sum / (double)samples,
+        (double)minimum,
+        (double)maximum,
+        samples,
+        interval_us
+    );
+    return write_text(fd, message);
+}
+
 static int handle_status(int fd) {
     char message[256];
     snprintf(
@@ -1412,6 +1636,8 @@ struct client_context {
 
 static void handle_client(int client_fd) {
     char line[DLV_MAX_LINE];
+    uint64_t next_stream_end_sample_index = 0u;
+    bool next_stream_cursor_valid = false;
 
     LOG("Client connected");
     while (g_running) {
@@ -1422,6 +1648,10 @@ static void handle_client(int client_fd) {
             if (write_text(client_fd, "PONG\n") < 0) break;
         } else if (strcmp(line, "IDN") == 0) {
             if (write_text(client_fd, "DIAMONDLEV_SERVER direct_fpga_scope\n") < 0) break;
+        } else if (strcmp(line, "VERSION") == 0) {
+            if (write_text(client_fd, "DIAMONDLEV_SERVER_VERSION " DLV_SERVER_VERSION "\n") < 0) break;
+        } else if (strcmp(line, "CAPABILITIES") == 0) {
+            if (write_text(client_fd, "CAPABILITIES READ_STREAM_META READ_STREAM_NEXT READ_LOCKIN GET_AIN_STATS SAFE_SHUTDOWN\n") < 0) break;
         } else if (strcmp(line, "STATUS") == 0) {
             if (handle_status(client_fd) < 0) break;
         } else if (strncmp(line, "READ_TRIGGERED_SCOPE ", 21) == 0) {
@@ -1430,10 +1660,24 @@ static void handle_client(int client_fd) {
             if (handle_read_scope(client_fd, line + 11) < 0) break;
         } else if (strncmp(line, "START_STREAM ", 13) == 0) {
             if (handle_start_stream(client_fd, line + 13) < 0) break;
+            /* START_STREAM sets sample counter zero at the current completed
+             * sample. The first NEXT response should begin with samples that
+             * arrive after it, rather than one stale pre-start sample. */
+            next_stream_end_sample_index = 0u;
+            next_stream_cursor_valid = true;
         } else if (strcmp(line, "STOP_STREAM") == 0) {
             if (handle_stop_stream(client_fd) < 0) break;
+        } else if (strncmp(line, "READ_STREAM_META ", 17) == 0) {
+            if (handle_read_stream(client_fd, line + 17, true) < 0) break;
+        } else if (strncmp(line, "READ_STREAM_NEXT ", 17) == 0) {
+            if (handle_read_stream_next(
+                client_fd,
+                line + 17,
+                &next_stream_end_sample_index,
+                &next_stream_cursor_valid
+            ) < 0) break;
         } else if (strncmp(line, "READ_STREAM ", 12) == 0) {
-            if (handle_read_stream(client_fd, line + 12) < 0) break;
+            if (handle_read_stream(client_fd, line + 12, false) < 0) break;
         } else if (strncmp(line, "READ_FFT ", 9) == 0) {
             if (handle_read_fft(client_fd, line + 9) < 0) break;
         } else if (strncmp(line, "READ_LOCKIN ", 12) == 0) {
@@ -1442,6 +1686,8 @@ static void handle_client(int client_fd) {
             if (handle_set_dio(client_fd, line + 8) < 0) break;
         } else if (strncmp(line, "GET_DIO ", 8) == 0) {
             if (handle_get_dio(client_fd, line + 8) < 0) break;
+        } else if (strncmp(line, "GET_AIN_STATS ", 14) == 0) {
+            if (handle_get_ain_stats(client_fd, line + 14) < 0) break;
         } else if (strncmp(line, "GET_AIN ", 8) == 0) {
             if (handle_get_ain(client_fd, line + 8) < 0) break;
         } else if (strncmp(line, "SET_ASG ", 8) == 0) {
@@ -1450,6 +1696,8 @@ static void handle_client(int client_fd) {
             const char *args = line + 8;
             while (*args == ' ') args++;
             if (handle_stop_asg(client_fd, args) < 0) break;
+        } else if (strcmp(line, "SAFE_SHUTDOWN") == 0) {
+            if (handle_safe_shutdown(client_fd) < 0) break;
         } else {
             LOG("Unknown command: %s", line);
             if (write_text(client_fd, "ERR UNKNOWN_COMMAND\n") < 0) break;
@@ -1480,6 +1728,7 @@ int main(int argc, char **argv) {
 
     signal(SIGINT, handle_signal);
     signal(SIGTERM, handle_signal);
+    signal(SIGPIPE, SIG_IGN);
 
     /*
      * Boot-safe startup:
@@ -1545,6 +1794,7 @@ int main(int argc, char **argv) {
             if (g_running) perror("accept");
             break;
         }
+        configure_client_socket(client_fd);
 
         struct client_context *ctx = (struct client_context *)calloc(1, sizeof(struct client_context));
         if (ctx == NULL) {
@@ -1563,6 +1813,7 @@ int main(int argc, char **argv) {
         pthread_detach(thread);
     }
 
+    safe_shutdown_hardware();
     close(server_fd);
     release_scope_mmap();
     rp_Release();

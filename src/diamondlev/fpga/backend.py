@@ -42,12 +42,17 @@ class NativeFpgaBackend:
         self.stream_running = False
         self.stream_decimation: int | None = None
         self.stream_channels: int | None = None
+        self.last_stream_start_sample_index: int | None = None
+        self.last_stream_end_sample_index: int | None = None
+        self.last_stream_frame_length: int = 0
         self.trigger_source = "immediately"
         self.trigger_level_v = 0.0
         self.trigger_mode = "auto"
         self.trigger_pretrigger = 0.30
         self.trigger_timeout_ms = 1000
         self.average = False
+        self.server_version: str | None = None
+        self.server_capabilities: set[str] = set()
         self.client = DiamondLevFpgaClient(host, port=port, timeout_s=timeout_s)
 
     @property
@@ -59,6 +64,8 @@ class NativeFpgaBackend:
             self.client.connect()
             if not self.client.ping():
                 raise NativeFpgaError("DiamondLev FPGA server did not respond to PING")
+            self.server_version = self.client.version()
+            self.server_capabilities = self.client.capabilities()
             self.startup_message = (
                 f"Native FPGA connected to DiamondLev board server on port {self.port}"
             )
@@ -81,6 +88,47 @@ class NativeFpgaBackend:
         finally:
             self.stream_running = False
             self.client.close()
+
+    def safe_shutdown(self, laser_pin: str = "DIO1_P") -> None:
+        """Put all DiamondLev-controlled hardware into its safe idle state.
+
+        SAFE_SHUTDOWN is atomic on current board servers.  The legacy fallback
+        deliberately attempts every output even when an earlier command fails.
+        """
+        errors: list[str] = []
+        try:
+            self.client.safe_shutdown()
+            self.stream_running = False
+            return
+        except Exception as exc:
+            if "UNKNOWN_COMMAND" not in str(exc):
+                errors.append(str(exc))
+
+        for description, command in (
+            ("OUT1", lambda: self.client.stop_asg("out1")),
+            ("OUT2", lambda: self.client.stop_asg("out2")),
+            (laser_pin, lambda: self.client.set_dio(laser_pin, False)),
+            ("stream", self.client.stop_stream),
+        ):
+            try:
+                command()
+            except Exception as exc:
+                errors.append(f"{description}: {exc}")
+        self.stream_running = False
+        if errors:
+            raise NativeFpgaError("Safe shutdown incomplete: " + "; ".join(errors))
+
+    def recover_connection(self) -> None:
+        """Reconnect after a transient native-server or TCP failure."""
+        logger.info("native fpga recovery reconnect host=%s port=%s", self.host, self.port)
+        self.stream_running = False
+        self.stream_decimation = None
+        self.stream_channels = None
+        self.last_stream_start_sample_index = None
+        self.last_stream_end_sample_index = None
+        self.last_stream_frame_length = 0
+        self.client.close()
+        self.connect()
 
     def identify(self) -> str:
         if self.client.is_connected:
@@ -134,6 +182,9 @@ class NativeFpgaBackend:
                 if self.stream_running:
                     self.client.stop_stream()
                     self.stream_running = False
+                self.last_stream_start_sample_index = None
+                self.last_stream_end_sample_index = None
+                self.last_stream_frame_length = 0
                 ch1, ch2 = self.client.read_triggered_scope(
                     decimation=decimation,
                     length=self.stream_chunk_length,
@@ -147,10 +198,38 @@ class NativeFpgaBackend:
                 mode = f"triggered:{self.trigger_mode}"
             else:
                 self._ensure_stream(decimation=decimation, channels=channels)
-                ch1, ch2 = self.client.read_stream(
+                frame = self.client.read_stream_frame(
                     chunk_length=self.stream_chunk_length,
                     channels=channels,
                 )
+                ch1, ch2 = frame.ch1, frame.ch2
+                if (
+                    frame.end_sample_index is not None
+                    and frame.frame_length > 0
+                    and frame.start_sample_index is not None
+                    and frame.start_sample_index < 0
+                ):
+                    # Immediately after START_STREAM the ring still contains
+                    # samples from the previous scope epoch.  Keep only samples
+                    # written since this stream started.
+                    valid_length = max(
+                        0,
+                        min(frame.frame_length, frame.end_sample_index + 1),
+                    )
+                    if valid_length:
+                        ch1 = ch1[-valid_length:] if ch1.size else ch1
+                        ch2 = ch2[-valid_length:] if ch2.size else ch2
+                    else:
+                        ch1 = np.array([], dtype=np.float64)
+                        ch2 = np.array([], dtype=np.float64)
+                actual_length = max(ch1.size, ch2.size)
+                self.last_stream_start_sample_index = (
+                    frame.end_sample_index - actual_length + 1
+                    if frame.end_sample_index is not None and actual_length > 0
+                    else None
+                )
+                self.last_stream_end_sample_index = frame.end_sample_index
+                self.last_stream_frame_length = actual_length
                 mode = "stream"
 
             logger.debug(
@@ -165,6 +244,9 @@ class NativeFpgaBackend:
             return ch1, ch2
         except Exception as exc:
             logger.exception("native fpga read_fast failed")
+            self.stream_running = False
+            self.stream_decimation = None
+            self.stream_channels = None
             raise NativeFpgaError(
                 f"Native FPGA acquisition failed: {exc}"
             ) from exc
@@ -219,6 +301,23 @@ class NativeFpgaBackend:
         except Exception as exc:
             raise NativeFpgaError(f"Native AIN{channel} read failed: {exc}") from exc
 
+    def read_slow_stats(
+        self,
+        channel: int = 0,
+        samples: int = 64,
+        interval_us: int = 312,
+    ) -> dict[str, float | int]:
+        try:
+            return self.client.get_ain_stats(
+                channel,
+                samples=samples,
+                interval_us=interval_us,
+            )
+        except Exception as exc:
+            raise NativeFpgaError(
+                f"Native AIN{channel} statistics read failed: {exc}"
+            ) from exc
+
     def set_dio(self, pin: str, state: bool) -> None:
         try:
             self.client.set_dio(pin, state)
@@ -233,6 +332,13 @@ class NativeFpgaBackend:
 
     def set_laser(self, enabled: bool, pin: str = "DIO1_P") -> None:
         self.set_dio(pin, enabled)
+        actual = self.get_dio(pin)
+        if actual != enabled:
+            expected = "high" if enabled else "low"
+            observed = "high" if actual else "low"
+            raise NativeFpgaError(
+                f"Laser enable pin {pin} did not latch {expected}; read back {observed}"
+            )
 
     def _ensure_stream(self, decimation: int, channels: int) -> None:
         if channels == 0:
