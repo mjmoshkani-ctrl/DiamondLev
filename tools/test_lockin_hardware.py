@@ -39,8 +39,8 @@ def recv_lockin(sock: socket.socket) -> tuple[bytes, tuple[float, ...], int, int
 def main() -> int:
     parser = argparse.ArgumentParser()
     parser.add_argument("--host", default="169.254.101.38")
-    parser.add_argument("--port", type=int, default=2223)
-    parser.add_argument("--bind", default="169.254.107.17")
+    parser.add_argument("--port", type=int, default=2222)
+    parser.add_argument("--bind", default="")
     args = parser.parse_args()
 
     with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as sock:

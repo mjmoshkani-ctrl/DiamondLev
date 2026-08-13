@@ -11,6 +11,10 @@ import numpy as np
 from PyQt6.QtCore import QObject, pyqtSignal, pyqtSlot
 
 from diamondlev.fpga import NativeFpgaBackend
+from diamondlev.fpga.streaming import (
+    new_stream_sample_count,
+    recommended_stream_chunk_length,
+)
 
 logger = logging.getLogger("diamondlev")
 
@@ -43,6 +47,8 @@ class AcquisitionWorker(QObject):
         self.settings = settings
         self._stop_event = Event()
         self._interval_event = Event()
+        self._last_emitted_stream_end_sample_index: int | None = None
+        self._stream_overrun_events = 0
 
     @pyqtSlot(int)
     def set_update_interval_ms(self, interval_ms: int) -> None:
@@ -57,8 +63,24 @@ class AcquisitionWorker(QObject):
             self.status.emit(f"Invalid Red Pitaya decimation: {decimation}")
             return
         self.settings.decimation = int(decimation)
+        self._last_emitted_stream_end_sample_index = None
         self._interval_event.set()
         logger.info("acquisition decimation changed decimation=%s", decimation)
+
+    @pyqtSlot(bool, bool)
+    def set_channels(self, read_ch1: bool, read_ch2: bool) -> None:
+        if not read_ch1 and not read_ch2:
+            self.status.emit("Select at least one acquisition channel")
+            return
+        self.settings.read_ch1 = bool(read_ch1)
+        self.settings.read_ch2 = bool(read_ch2)
+        self._last_emitted_stream_end_sample_index = None
+        self._interval_event.set()
+        logger.info(
+            "acquisition channels changed ch1=%s ch2=%s",
+            self.settings.read_ch1,
+            self.settings.read_ch2,
+        )
 
     @pyqtSlot(object)
     def set_scope_settings(self, settings: object) -> None:
@@ -121,6 +143,11 @@ class AcquisitionWorker(QObject):
             while not self._stop_event.is_set():
                 t0 = time.time()
                 try:
+                    if hasattr(self.rp, "stream_chunk_length"):
+                        self.rp.stream_chunk_length = recommended_stream_chunk_length(
+                            self.settings.decimation,
+                            self.settings.update_ms,
+                        )
                     if hasattr(self.rp, "configure_scope"):
                         self.rp.configure_scope(
                             trigger_source=self.settings.scope_trigger_source,
@@ -140,6 +167,50 @@ class AcquisitionWorker(QObject):
                     timestamp = time.time()
                     fs = 125e6 / self.settings.decimation
                     dt_acq = time.time() - t0
+                    stream_start = getattr(
+                        self.rp, "last_stream_start_sample_index", None
+                    )
+                    stream_end = getattr(
+                        self.rp, "last_stream_end_sample_index", None
+                    )
+                    stream_length = getattr(
+                        self.rp, "last_stream_frame_length", max(ch1.size, ch2.size)
+                    )
+                    keep_count, lost_count = new_stream_sample_count(
+                        stream_length,
+                        stream_end,
+                        self._last_emitted_stream_end_sample_index,
+                    )
+                    if stream_end is not None:
+                        self._last_emitted_stream_end_sample_index = int(stream_end)
+                    if keep_count <= 0:
+                        # The FPGA write pointer has not advanced yet. Avoid a
+                        # duplicate GUI packet and retain the normal poll pace.
+                        self._interval_event.clear()
+                        self._interval_event.wait(
+                            max(0.001, self.settings.update_ms / 1000.0)
+                        )
+                        continue
+                    if keep_count < stream_length:
+                        ch1 = ch1[-keep_count:] if ch1.size else ch1
+                        ch2 = ch2[-keep_count:] if ch2.size else ch2
+                    if lost_count:
+                        self._stream_overrun_events += 1
+                        self.status.emit(
+                            f"Stream overrun: {lost_count} samples lost; "
+                            "continuing from newest FPGA data"
+                        )
+                        logger.warning(
+                            "stream overrun lost_samples=%s events=%s",
+                            lost_count,
+                            self._stream_overrun_events,
+                        )
+                    emitted_length = max(ch1.size, ch2.size)
+                    emitted_start = (
+                        int(stream_end) - emitted_length + 1
+                        if stream_end is not None and emitted_length > 0
+                        else stream_start
+                    )
                     self.data_ready.emit(
                         {
                             "timestamp": timestamp,
@@ -148,13 +219,17 @@ class AcquisitionWorker(QObject):
                             "ain": np.nan,
                             "decimation": self.settings.decimation,
                             "fs": fs,
-                            "duration_s": max(ch1.size, ch2.size) / fs if fs > 0 else np.nan,
+                            "duration_s": emitted_length / fs if fs > 0 else np.nan,
                             "dt_acq": dt_acq,
                             "backend": self.settings.backend,
                             "trigger_source": self.settings.scope_trigger_source,
                             "trigger_mode": self.settings.scope_trigger_mode,
                             "trigger_level_v": self.settings.scope_trigger_level_v,
                             "pretrigger": self.settings.scope_pretrigger,
+                            "stream_start_sample_index": emitted_start,
+                            "stream_end_sample_index": stream_end,
+                            "stream_frame_length": emitted_length,
+                            "stream_overrun_lost_samples": lost_count,
                         }
                     )
                     logger.debug(
@@ -170,6 +245,22 @@ class AcquisitionWorker(QObject):
                 except Exception as exc:
                     self.status.emit(f"Acquisition error: {exc}")
                     logger.exception("acquisition worker exception")
+                    if (
+                        not self._stop_event.is_set()
+                        and hasattr(self.rp, "recover_connection")
+                    ):
+                        try:
+                            self._last_emitted_stream_end_sample_index = None
+                            self.rp.recover_connection()
+                            self.status.emit("Native acquisition reconnected")
+                        except Exception as reconnect_exc:
+                            self.status.emit(
+                                f"Native acquisition reconnect failed: {reconnect_exc}"
+                            )
+                            logger.warning(
+                                "native acquisition reconnect failed: %s",
+                                reconnect_exc,
+                            )
 
                 elapsed = time.time() - t0
                 wait_s = max(0.0, (self.settings.update_ms / 1000.0) - elapsed)
@@ -202,28 +293,38 @@ class SlowMonitorWorker(QObject):
         port: int = 2222,
         poll_hz: float = 10.0,
         timeout_s: float = 1.0,
-        max_points: int = 10_000,
+        monitor_channel: int = 0,
+        average_samples: int = 5,
     ) -> None:
         super().__init__()
         self.host = host
         self.port = port
         self.poll_hz = self._clamp_poll_hz(poll_hz)
         self.timeout_s = timeout_s
-        self.max_points = max_points
+        self.monitor_channel = max(0, min(3, int(monitor_channel)))
+        self.average_samples = max(1, min(64, int(average_samples)))
         self._stop_event = Event()
         self._interval_event = Event()
-        self.time_buffer: deque[float] = deque(maxlen=max_points)
-        self.ain0_buffer: deque[float] = deque(maxlen=max_points)
-        self.ain1_buffer: deque[float] = deque(maxlen=max_points)
+        self._recent_monitor_values: deque[float] = deque(
+            maxlen=self.average_samples
+        )
         self.rp: NativeFpgaBackend | None = None
         self._consecutive_errors = 0
         self._sample_index = 0
+        self._last_reconnect_attempt = 0.0
 
     @pyqtSlot(float)
     def set_poll_hz(self, poll_hz: float) -> None:
         self.poll_hz = self._clamp_poll_hz(poll_hz)
         self._interval_event.set()
         logger.info("slow monitor poll rate changed poll_hz=%.3f", self.poll_hz)
+
+    @pyqtSlot(int)
+    def set_monitor_channel(self, channel: int) -> None:
+        self.monitor_channel = max(0, min(3, int(channel)))
+        self._recent_monitor_values.clear()
+        self._interval_event.set()
+        logger.info("slow monitor channel changed channel=AIN%s", self.monitor_channel)
 
     def _connect_backend(self) -> None:
         if self.rp is not None:
@@ -237,6 +338,7 @@ class SlowMonitorWorker(QObject):
             timeout_s=self.timeout_s,
         )
         self.rp.connect()
+        self._recent_monitor_values.clear()
         self._consecutive_errors = 0
 
     @pyqtSlot()
@@ -244,7 +346,10 @@ class SlowMonitorWorker(QObject):
         self._stop_event.clear()
         try:
             self._connect_backend()
-            self.status.emit(f"Native AIN0 monitor running at {self.poll_hz:.1f} Hz")
+            self.status.emit(
+                f"Native AIN{self.monitor_channel} monitor running at "
+                f"{self.poll_hz:.1f} Hz"
+            )
             logger.info(
                 "native AIN0 monitor start host=%s port=%s poll_hz=%.3f",
                 self.host,
@@ -263,18 +368,18 @@ class SlowMonitorWorker(QObject):
                     if self.rp is None or not self.rp.is_connected:
                         self._connect_backend()
 
-                    # AIN0 is the monitor photodiode. Do not let an unused
-                    # AIN1 failure suppress otherwise valid AIN0 samples.
                     request_started = time.monotonic()
-                    ain0 = float(self.rp.read_slow(0))
+                    sample = float(self.rp.read_slow(self.monitor_channel))
                     request_duration_s = time.monotonic() - request_started
+                    self._recent_monitor_values.append(sample)
+                    recent = np.asarray(self._recent_monitor_values, dtype=float)
+                    ain0 = float(np.mean(recent))
+                    minimum = float(np.min(recent))
+                    maximum = float(np.max(recent))
                     ain1 = np.nan
                     timestamp = time.time()
                     self._sample_index += 1
 
-                    self.time_buffer.append(timestamp)
-                    self.ain0_buffer.append(ain0)
-                    self.ain1_buffer.append(ain1)
                     self._consecutive_errors = 0
 
                     self.data_ready.emit(
@@ -282,35 +387,52 @@ class SlowMonitorWorker(QObject):
                             "timestamp": timestamp,
                             "ain0": ain0,
                             "ain1": ain1,
+                            "ain_min": minimum,
+                            "ain_max": maximum,
+                            "monitor_channel": self.monitor_channel,
+                            "averaged": recent.size > 1,
+                            "average_samples": int(recent.size),
                             "poll_hz": self.poll_hz,
                             "sample_index": self._sample_index,
                             "request_duration_s": request_duration_s,
                             "received_monotonic_s": time.monotonic(),
-                            "buffer": {
-                                "time": list(self.time_buffer),
-                                "ain0": list(self.ain0_buffer),
-                                "ain1": list(self.ain1_buffer),
-                            },
                         }
                     )
                     logger.debug(
-                        "native AIN0 frame ain0=%.6g dt=%.3f ms",
+                        "native AIN%s frame mean=%.6g min=%.6g max=%.6g dt=%.3f ms",
+                        self.monitor_channel,
                         ain0,
+                        minimum,
+                        maximum,
                         (time.monotonic() - t0) * 1000.0,
                     )
                 except Exception as exc:
                     self._consecutive_errors += 1
-                    self.status.emit(
-                        f"AIN0 monitor error ({self._consecutive_errors}): {exc}"
-                    )
-                    logger.exception("native AIN0 monitor exception")
+                    if self._consecutive_errors == 1 or self._consecutive_errors % 10 == 0:
+                        self.status.emit(
+                            f"AIN{self.monitor_channel} monitor error "
+                            f"({self._consecutive_errors}): {exc}"
+                        )
+                        logger.warning(
+                            "native AIN%s monitor error count=%s: %s",
+                            self.monitor_channel,
+                            self._consecutive_errors,
+                            exc,
+                        )
 
                     # Reconnect after repeated failures. This handles a server
                     # restart without requiring the GUI to be restarted.
-                    if self._consecutive_errors >= 3:
+                    reconnect_now = time.monotonic()
+                    if (
+                        self._consecutive_errors >= 3
+                        and reconnect_now - self._last_reconnect_attempt >= 5.0
+                    ):
+                        self._last_reconnect_attempt = reconnect_now
                         try:
                             self._connect_backend()
-                            self.status.emit("AIN0 monitor reconnected")
+                            self.status.emit(
+                                f"AIN{self.monitor_channel} monitor reconnected"
+                            )
                         except Exception as reconnect_exc:
                             logger.warning(
                                 "AIN0 monitor reconnect failed: %s",

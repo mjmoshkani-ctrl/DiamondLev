@@ -66,11 +66,16 @@ class LockInTab(QWidget):
         layout.addWidget(self.phase_plot, stretch=1)
 
     def _build_panel(self) -> QGroupBox:
-        box = QGroupBox("Native FPGA Lock-In")
+        box = QGroupBox("Native Lock-In (FPGA-timed)")
         layout = QGridLayout(box)
 
         self.module_box = QComboBox()
         self.module_box.addItems(["iq0", "iq1", "iq2"])
+        self.module_box.setEnabled(False)
+        self.module_box.setToolTip(
+            "Reserved for a future FPGA lock-in bitstream. Current demodulation "
+            "runs in the native server using FPGA sample timing."
+        )
 
         self.input_box = QComboBox()
         self.input_box.addItem("In1", "in1")
@@ -87,7 +92,7 @@ class LockInTab(QWidget):
         )
 
         self.bandwidth_box = QDoubleSpinBox()
-        self.bandwidth_box.setRange(0.0, 10e6)
+        self.bandwidth_box.setRange(0.001, 10e6)
         self.bandwidth_box.setValue(100.0)
         self.bandwidth_box.setSuffix(" Hz")
         self.bandwidth_box.setDecimals(1)
@@ -138,7 +143,7 @@ class LockInTab(QWidget):
         self.minimum_r_box = QDoubleSpinBox()
         self.minimum_r_box.setRange(0.0, 10.0)
         self.minimum_r_box.setDecimals(6)
-        self.minimum_r_box.setValue(0.001)
+        self.minimum_r_box.setValue(0.000001)
         self.minimum_r_box.setSuffix(" V")
         self.minimum_r_box.setToolTip(
             "Below this magnitude phase is undefined and is hidden."
@@ -150,9 +155,7 @@ class LockInTab(QWidget):
         self.output_box = QComboBox()
         for label, value in (
             ("Off", "off"),
-            ("OUT2", "out2"),
             ("OUT1", "out1"),
-            ("Both", "both"),
         ):
             self.output_box.addItem(label, value)
 
@@ -164,6 +167,10 @@ class LockInTab(QWidget):
             ("Off", "off"),
         ):
             self.signal_box.addItem(label, value)
+        self.signal_box.setEnabled(False)
+        self.signal_box.setToolTip(
+            "Output routing is reserved for a future FPGA lock-in bitstream."
+        )
 
         self.apply_btn = QPushButton("Apply Lock-In")
         self.apply_btn.setObjectName("startButton")
@@ -174,7 +181,7 @@ class LockInTab(QWidget):
 
         self.sync_btn = QPushButton("Sync From Modulation")
 
-        self.status_label = QLabel("Stopped — FPGA output routing remains disabled")
+        self.status_label = QLabel("Stopped — native ARM DSP, FPGA sample timing")
         self.status_label.setObjectName("mutedLabel")
 
         layout.addWidget(QLabel("Module"), 0, 0)
@@ -191,9 +198,9 @@ class LockInTab(QWidget):
         layout.addWidget(self.gain_box, 5, 1)
         layout.addWidget(QLabel("Phase valid above R"), 6, 0)
         layout.addWidget(self.minimum_r_box, 6, 1)
-        layout.addWidget(QLabel("FPGA output signal"), 7, 0)
+        layout.addWidget(QLabel("Output signal (reserved)"), 7, 0)
         layout.addWidget(self.signal_box, 7, 1)
-        layout.addWidget(QLabel("Reference output (routing disabled)"), 8, 0)
+        layout.addWidget(QLabel("Timing reference"), 8, 0)
         layout.addWidget(self.output_box, 8, 1)
         layout.addWidget(self.sync_btn, 9, 0, 1, 2)
         layout.addWidget(self.apply_btn, 10, 0)
@@ -209,7 +216,7 @@ class LockInTab(QWidget):
         return box
 
     def _build_compact_panel(self) -> QGroupBox:
-        box = QGroupBox("Native FPGA Lock-In")
+        box = QGroupBox("Native Lock-In (FPGA-timed)")
         layout = QGridLayout(box)
         self.settings_btn = QPushButton("Lock-In Settings...")
         self.settings_btn.clicked.connect(self.settings_dialog.show)

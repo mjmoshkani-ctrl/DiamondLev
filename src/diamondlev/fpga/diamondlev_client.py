@@ -5,6 +5,7 @@ import os
 import socket
 import struct
 import time
+from dataclasses import dataclass
 from threading import RLock
 
 import numpy as np
@@ -16,15 +17,30 @@ logger = logging.getLogger("diamondlev")
 
 DLV_MAGIC = b"DLV1"
 DLV_HEADER = struct.Struct("<4sII")
+DLS_MAGIC = b"DLS1"
+DLS_HEADER = struct.Struct("<4sIIQ")
 LOCKIN_FRAME = struct.Struct("<4sdddddd")
 LOCKIN_FRAME_V2 = struct.Struct("<4sdddddddQI")
-DEFAULT_BIND_BY_HOST = {
-    "169.254.101.38": "169.254.107.17",
-}
-
 
 class DiamondLevFpgaProtocolError(RuntimeError):
     """Raised when the DiamondLev board server returns an invalid frame."""
+
+
+@dataclass(frozen=True, slots=True)
+class StreamFrame:
+    ch1: NDArray[np.float64]
+    ch2: NDArray[np.float64]
+    end_sample_index: int | None = None
+
+    @property
+    def frame_length(self) -> int:
+        return max(self.ch1.size, self.ch2.size)
+
+    @property
+    def start_sample_index(self) -> int | None:
+        if self.end_sample_index is None or self.frame_length <= 0:
+            return None
+        return int(self.end_sample_index) - self.frame_length + 1
 
 
 class DiamondLevFpgaClient:
@@ -45,9 +61,12 @@ class DiamondLevFpgaClient:
         self.port = port
         self.timeout_s = timeout_s
         configured_bind = bind_host or os.environ.get("DIAMONDLEV_BIND_HOST")
-        self.bind_host = configured_bind or DEFAULT_BIND_BY_HOST.get(host)
+        self.bind_host = configured_bind.strip() if configured_bind else None
         self.sock: socket.socket | None = None
         self._lock = RLock()
+        self._stream_metadata_supported: bool | None = None
+        self._stream_next_supported: bool | None = None
+        self._ain_stats_supported: bool | None = None
 
     @property
     def is_connected(self) -> bool:
@@ -57,6 +76,7 @@ class DiamondLevFpgaClient:
         with self._lock:
             self.close()
             source_address = (self.bind_host, 0) if self.bind_host else None
+            attempted_bind = self.bind_host
             last_error: OSError | None = None
             for attempt in range(3):
                 try:
@@ -71,10 +91,26 @@ class DiamondLevFpgaClient:
                     break
                 except OSError as exc:
                     last_error = exc
+                    if (
+                        source_address is not None
+                        and (
+                            getattr(exc, "winerror", None) == 10049
+                            or exc.errno == getattr(socket, "EADDRNOTAVAIL", 99)
+                        )
+                    ):
+                        logger.warning(
+                            "bind host %s is unavailable; retrying with OS route",
+                            self.bind_host,
+                        )
+                        source_address = None
                     if attempt < 2:
                         time.sleep(0.15 * (attempt + 1))
             if self.sock is None:
-                bind_detail = self.bind_host or "automatic route"
+                bind_detail = (
+                    f"{attempted_bind}, then OS route"
+                    if attempted_bind and source_address is None
+                    else attempted_bind or "automatic route"
+                )
                 raise TimeoutError(
                     f"could not connect to {self.host}:{self.port} via "
                     f"{bind_detail} after 3 attempts: {last_error}"
@@ -83,6 +119,9 @@ class DiamondLevFpgaClient:
 
     def close(self) -> None:
         with self._lock:
+            self._stream_metadata_supported = None
+            self._stream_next_supported = None
+            self._ain_stats_supported = None
             if self.sock is None:
                 return
             try:
@@ -98,6 +137,26 @@ class DiamondLevFpgaClient:
 
     def status(self) -> str:
         return self.query_text("STATUS")
+
+    def version(self) -> str | None:
+        try:
+            response = self.query_text("VERSION")
+        except DiamondLevFpgaProtocolError as exc:
+            if "UNKNOWN_COMMAND" in str(exc):
+                return None
+            raise
+        parts = response.split(maxsplit=1)
+        return parts[1] if len(parts) == 2 else response
+
+    def capabilities(self) -> set[str]:
+        try:
+            response = self.query_text("CAPABILITIES")
+        except DiamondLevFpgaProtocolError as exc:
+            if "UNKNOWN_COMMAND" in str(exc):
+                return set()
+            raise
+        parts = response.split()
+        return set(parts[1:] if parts and parts[0] == "CAPABILITIES" else parts)
 
     def query_text(self, command: str) -> str:
         with self._lock:
@@ -158,15 +217,67 @@ class DiamondLevFpgaClient:
     def stop_stream(self) -> str:
         return self.query_text("STOP_STREAM")
 
+    def safe_shutdown(self) -> str:
+        """Atomically stop acquisition/outputs and lower the laser enable pin."""
+        return self.query_text("SAFE_SHUTDOWN")
+
     def read_stream(
         self,
         chunk_length: int = 2_048,
         channels: int = 3,
     ) -> tuple[NDArray[np.float64], NDArray[np.float64]]:
+        frame = self.read_stream_frame(
+            chunk_length=chunk_length,
+            channels=channels,
+        )
+        return frame.ch1, frame.ch2
+
+    def read_stream_frame(
+        self,
+        chunk_length: int = 2_048,
+        channels: int = 3,
+    ) -> StreamFrame:
         channels &= 0x3
         if channels == 0:
-            return np.array([], dtype=np.float64), np.array([], dtype=np.float64)
-        return self._read_binary_frame(f"READ_STREAM {int(chunk_length)} {int(channels)}")
+            empty = np.array([], dtype=np.float64)
+            return StreamFrame(empty, empty, None)
+        next_command = f"READ_STREAM_NEXT {int(chunk_length)} {int(channels)}"
+        metadata_command = (
+            f"READ_STREAM_META {int(chunk_length)} {int(channels)}"
+        )
+        legacy_command = f"READ_STREAM {int(chunk_length)} {int(channels)}"
+        # New servers retain a cursor for this TCP connection and return only
+        # samples not delivered by its preceding READ_STREAM_NEXT request.
+        # This removes repeated ring-buffer data from the network and makes a
+        # packet boundary an actual adjacent FPGA sample boundary.
+        if self._stream_next_supported is not False:
+            try:
+                ch1, ch2, end_sample_index = (
+                    self._read_binary_frame_with_metadata(next_command)
+                )
+                self._stream_next_supported = True
+                return StreamFrame(ch1, ch2, end_sample_index)
+            except DiamondLevFpgaProtocolError as exc:
+                if "UNKNOWN_COMMAND" not in str(exc):
+                    raise
+                self._stream_next_supported = False
+
+        if self._stream_metadata_supported is not False:
+            try:
+                ch1, ch2, end_sample_index = (
+                    self._read_binary_frame_with_metadata(metadata_command)
+                )
+                self._stream_metadata_supported = end_sample_index is not None
+                return StreamFrame(ch1, ch2, end_sample_index)
+            except DiamondLevFpgaProtocolError as exc:
+                if "UNKNOWN_COMMAND" not in str(exc):
+                    raise
+                self._stream_metadata_supported = False
+
+        ch1, ch2, end_sample_index = self._read_binary_frame_with_metadata(
+            legacy_command
+        )
+        return StreamFrame(ch1, ch2, end_sample_index)
 
     def read_fft(
         self,
@@ -314,6 +425,48 @@ class DiamondLevFpgaClient:
             raise DiamondLevFpgaProtocolError(f"Unexpected GET_AIN response: {response!r}")
         return float(parts[1])
 
+    def get_ain_stats(
+        self,
+        channel: int | str = 0,
+        samples: int = 64,
+        interval_us: int = 312,
+    ) -> dict[str, float | int]:
+        if self._ain_stats_supported is not False:
+            try:
+                response = self.query_text(
+                    f"GET_AIN_STATS {channel} {int(samples)} {int(interval_us)}"
+                )
+                parts = response.split()
+                if len(parts) < 7 or parts[0] != "AIN_STATS":
+                    raise DiamondLevFpgaProtocolError(
+                        f"Unexpected GET_AIN_STATS response: {response!r}"
+                    )
+                self._ain_stats_supported = True
+                return {
+                    "channel": int(parts[1]),
+                    "mean": float(parts[2]),
+                    "minimum": float(parts[3]),
+                    "maximum": float(parts[4]),
+                    "samples": int(parts[5].split("=", 1)[1]),
+                    "interval_us": int(parts[6].split("=", 1)[1]),
+                    "averaged": True,
+                }
+            except DiamondLevFpgaProtocolError as exc:
+                if "UNKNOWN_COMMAND" not in str(exc):
+                    raise
+                self._ain_stats_supported = False
+
+        value = self.get_ain(channel)
+        return {
+            "channel": int(channel),
+            "mean": value,
+            "minimum": value,
+            "maximum": value,
+            "samples": 1,
+            "interval_us": 0,
+            "averaged": False,
+        }
+
     def set_asg(
         self,
         output: str = "out1",
@@ -332,6 +485,13 @@ class DiamondLevFpgaClient:
         return self.query_text(f"STOP_ASG {output}")
 
     def _read_binary_frame(self, command: str) -> tuple[NDArray[np.float64], NDArray[np.float64]]:
+        ch1, ch2, _end_sample_index = self._read_binary_frame_with_metadata(command)
+        return ch1, ch2
+
+    def _read_binary_frame_with_metadata(
+        self,
+        command: str,
+    ) -> tuple[NDArray[np.float64], NDArray[np.float64], int | None]:
         with self._lock:
             sock = self._require_socket()
             sock.sendall((command.rstrip() + "\n").encode("ascii"))
@@ -339,15 +499,25 @@ class DiamondLevFpgaClient:
             if prefix.startswith(b"ERR "):
                 message = prefix + self._recv_line()
                 raise DiamondLevFpgaProtocolError(message.decode(errors="replace").strip())
-            if prefix != DLV_MAGIC:
+            if prefix not in (DLV_MAGIC, DLS_MAGIC):
                 remainder = self._recv_line()
                 text = (prefix + remainder).decode(errors="replace").strip()
                 raise DiamondLevFpgaProtocolError(f"Unexpected binary-frame response: {text!r}")
 
-            rest = self._recv_exact(DLV_HEADER.size - 4)
-            magic, frame_length, frame_channels = DLV_HEADER.unpack(prefix + rest)
-            if magic != DLV_MAGIC:
-                raise DiamondLevFpgaProtocolError("Invalid DLV1 frame magic")
+            if prefix == DLS_MAGIC:
+                rest = self._recv_exact(DLS_HEADER.size - 4)
+                magic, frame_length, frame_channels, end_sample_index = DLS_HEADER.unpack(
+                    prefix + rest
+                )
+                if magic != DLS_MAGIC:
+                    raise DiamondLevFpgaProtocolError("Invalid DLS1 frame magic")
+                stream_end_sample_index: int | None = int(end_sample_index)
+            else:
+                rest = self._recv_exact(DLV_HEADER.size - 4)
+                magic, frame_length, frame_channels = DLV_HEADER.unpack(prefix + rest)
+                if magic != DLV_MAGIC:
+                    raise DiamondLevFpgaProtocolError("Invalid DLV1 frame magic")
+                stream_end_sample_index = None
             if frame_channels & ~0x3:
                 raise DiamondLevFpgaProtocolError(f"Invalid channel mask: {frame_channels}")
 
@@ -367,7 +537,7 @@ class DiamondLevFpgaClient:
                 ch2 = values[offset : offset + frame_length].copy()
             else:
                 ch2 = np.array([], dtype=np.float64)
-            return ch1, ch2
+            return ch1, ch2, stream_end_sample_index
 
     def _require_socket(self) -> socket.socket:
         if self.sock is None:

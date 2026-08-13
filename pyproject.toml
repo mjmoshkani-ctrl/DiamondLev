@@ -1,0 +1,23 @@
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "diamondlev"
+dynamic = ["version"]
+description = "DiamondLev Red Pitaya acquisition and control GUI"
+readme = "README.md"
+requires-python = ">=3.10"
+dependencies = [
+    "numpy",
+    "scipy",
+    "pyqtgraph",
+    "PyQt6",
+    "opencv-python",
+]
+
+[tool.setuptools.packages.find]
+where = ["src"]
+
+[tool.setuptools.dynamic]
+version = {attr = "diamondlev._version.__version__"}
